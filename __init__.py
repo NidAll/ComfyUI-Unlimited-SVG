@@ -12,6 +12,10 @@ from .unlimited_svg.nodes import (
 )
 
 
+# Frontend extension: live SVG preview inside "Image to SVG" while it generates.
+WEB_DIRECTORY = "./web"
+
+
 class UnlimitedSVGExtension(ComfyExtension):
     async def get_node_list(self):
         return [

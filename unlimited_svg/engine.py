@@ -27,6 +27,8 @@ from .speculative import (
 
 _LOGGER = logging.getLogger(__name__)
 _PBAR_BATCH_TOKENS = 32
+# The KV cache starts with room for this many new tokens and grows by tiers from there.
+INITIAL_KV_NEW_TOKENS = 2048
 
 
 @dataclass
@@ -318,12 +320,22 @@ def run_unlimited_svg_generation(
     confirmed by the pin itself), its weights are pinned for this run only and decoding takes the same
     whole-model CUDA-graph path as a fully loaded classic patcher. Otherwise layers run through
     ComfyUI's prefetch queue and width-1 steps use its per-layer CUDA graphs, which re-capture a
-    layer whenever its weights moved.
+    layer whenever its weights moved. The pin is sized for the starting KV tier; if a later KV
+    growth cannot get memory while pinned, the decoder is unpinned and decoding continues on the
+    per-layer path, so pinned weights can page out to make room.
     """
     device = vision_embeds.device
     pinned = None
     if dynamic_vram and pin_decoder and device.type == "cuda":
         pinned = _pin_resident_decoder(model, device, vision_embeds.dtype)
+
+    def release_pin() -> None:
+        nonlocal pinned
+        modules, pinned = pinned, None
+        if modules is not None:
+            torch.cuda.synchronize(device)
+            comfy.model_prefetch.cleanup_prefetched_modules(model, modules)
+
     try:
         return _generate(
             model,
@@ -332,12 +344,11 @@ def run_unlimited_svg_generation(
             *args,
             static_weights=static_weights or pinned is not None,
             dynamic_vram=dynamic_vram and pinned is None,
+            release_pin=release_pin if pinned is not None else None,
             **kwargs,
         )
     finally:
-        if pinned is not None:
-            torch.cuda.synchronize(device)
-            comfy.model_prefetch.cleanup_prefetched_modules(model, pinned)
+        release_pin()
 
 
 def _generate(
@@ -358,9 +369,11 @@ def _generate(
     stop_on_svg_close: bool = True,
     cpu_embed: Optional[bool] = None,
     progress_callback: Optional[Callable[[int, int], None]] = None,
+    token_callback: Optional[Callable[[list[int]], None]] = None,
     static_weights: bool = True,
     free_memory: Optional[Callable[[int, torch.device], None]] = None,
     dynamic_vram: bool = False,
+    release_pin: Optional[Callable[[], None]] = None,
 ) -> tuple[str, GenerationStats]:
     """Prefill + decode; see `run_unlimited_svg_generation` for the residency contract."""
     t_start = time.perf_counter()
@@ -386,7 +399,7 @@ def _generate(
     inputs_embeds[0, img_mask_t] = vision_embeds[0].to(device=device, dtype=dtype)
 
     # Allocate tiered KV cache (grows dynamically if an SVG crosses 4K/8K/16K).
-    initial_cap = pick_capacity_tier(prompt_len + min(effective_max_new, 2048) + MAX_SPEC_ROWS, max_total)
+    initial_cap = pick_capacity_tier(prompt_len + min(effective_max_new, INITIAL_KV_NEW_TOKENS) + MAX_SPEC_ROWS, max_total)
     kv_cache = TieredKVCache(
         num_layers=config.num_hidden_layers,
         batch_size=1,
@@ -450,22 +463,28 @@ def _generate(
 
     # Dynamic VRAM: weights may page, so use ComfyUI's per-layer graphs instead (width-1 steps;
     # one graph per layer, so verify widths stay eager). Unsupported kernels fall back on error.
-    layer_graph_ok = (
-        prefetch
-        and use_cuda_graph
-        and use_triton_moe
-        and not graph_ok
-        and comfy.model_prefetch.malloc_graph_enabled(device)
-        and not getattr(mm.args, "disable_cuda_graphs", False)
-    )
+    layer_graph_ok = False
     layer_graph_io = None
     layer_graph_logits = None
-    if layer_graph_ok:
-        layer_graph_io = (
-            torch.empty((1, 1, config.hidden_size), dtype=dtype, device=device),
-            torch.empty_like(rope_table[:1]),
+
+    def setup_layer_graphs() -> None:
+        nonlocal layer_graph_ok, layer_graph_io, layer_graph_logits
+        layer_graph_ok = (
+            prefetch
+            and use_cuda_graph
+            and use_triton_moe
+            and not graph_ok
+            and comfy.model_prefetch.malloc_graph_enabled(device)
+            and not getattr(mm.args, "disable_cuda_graphs", False)
         )
-        layer_graph_logits = torch.empty((1, 1, config.vocab_size), dtype=dtype, device=device)
+        if layer_graph_ok:
+            layer_graph_io = (
+                torch.empty((1, 1, config.hidden_size), dtype=dtype, device=device),
+                torch.empty_like(rope_table[:1]),
+            )
+            layer_graph_logits = torch.empty((1, 1, config.vocab_size), dtype=dtype, device=device)
+
+    setup_layer_graphs()
 
     graphs: dict[int, _GraphBucket] = {}
     used_cuda_graph_any = False
@@ -603,7 +622,18 @@ def _generate(
                     new_cap = pick_capacity_tier(kv_cache.index + step_width + 1024, max_total)
                     if new_cap > kv_cache.capacity:
                         clear_graphs()
-                        if not _grow_kv_cache(kv_cache, new_cap, device, free_memory):
+                        grown = _grow_kv_cache(kv_cache, new_cap, device, free_memory)
+                        if not grown and release_pin is not None:
+                            # Pinned weights cannot page out: unpin and stream layers for the rest
+                            # of the run (whole-model graphs need weights that never move).
+                            _LOGGER.info("Unlimited-SVG: unpinning the decoder to grow the KV cache to %d tokens.", new_cap)
+                            release_pin()
+                            release_pin = None
+                            graph_ok = False
+                            prefetch = is_cuda
+                            setup_layer_graphs()
+                            grown = _grow_kv_cache(kv_cache, new_cap, device, free_memory)
+                        if not grown:
                             stopped_reason = "out_of_memory"
                             break
 
@@ -667,6 +697,9 @@ def _generate(
                     pbar_pending = 0
                     if progress_callback is not None:
                         progress_callback(len(generated), effective_max_new)
+                    if token_callback is not None:
+                        # Read-only view of the accepted tokens (live preview); must not mutate.
+                        token_callback(generated)
 
                 if hit_eos:
                     stopped_reason = "eos"

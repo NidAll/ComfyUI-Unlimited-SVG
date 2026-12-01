@@ -12,7 +12,8 @@ import comfy.model_management as mm
 from comfy_api.latest import io
 
 from .config import DEFAULT_PROMPT
-from .engine import build_prompt_tokens, run_unlimited_svg_generation
+from .engine import INITIAL_KV_NEW_TOKENS, build_prompt_tokens, run_unlimited_svg_generation
+from .live_preview import LiveSVGStream
 from .loader import (
     UnlimitedSVGHandle,
     list_unlimited_svg_models,
@@ -90,7 +91,11 @@ def _decode_embeds(
     max_new_tokens: int,
     **gen_kwargs,
 ):
-    """Load the decoder through ComfyUI with room for this run's KV cache, then generate."""
+    """Load the decoder through ComfyUI with room for this run's KV cache, then generate.
+
+    The whole-decoder pin (dynamic VRAM) is sized for the starting KV tier; the engine unpins
+    mid-run if a later KV growth needs the room.
+    """
     num_vis = int(embeds.shape[1])
     prompt_len = len(build_prompt_tokens(handle.tokenizer, handle.config, num_vis, prompt=prompt)[0])
     total_tokens = prompt_len + max_new_tokens
@@ -105,7 +110,7 @@ def _decode_embeds(
         use_triton_moe=handle._use_triton_moe(),
         static_weights=handle.decoder_weights_static(),
         dynamic_vram=handle.decoder_patcher.is_dynamic(),
-        pin_decoder=handle.decoder_fits_vram(total_tokens),
+        pin_decoder=handle.decoder_fits_vram(prompt_len + min(max_new_tokens, INITIAL_KV_NEW_TOKENS)),
         free_memory=handle.free_memory_for,
         **gen_kwargs,
     )
@@ -250,6 +255,7 @@ class UnlimitedSVGGenerate(io.ComfyNode):
                 io.String.Output(display_name="svg_code"),
                 io.String.Output(display_name="stats_json"),
             ],
+            hidden=[io.Hidden.unique_id],
         )
 
     @classmethod
@@ -284,25 +290,33 @@ class UnlimitedSVGGenerate(io.ComfyNode):
         else:
             encoded = vision_embeds
 
-        raw_text, stats = _decode_embeds(
-            model,
-            encoded["embeds"],
-            prompt=prompt,
-            max_new_tokens=max_new_tokens,
-            temperature=eff_temp,
-            top_p=eff_top_p,
-            top_k=top_k,
-            seed=seed,
-            speculative_mode=speculative_decoding,
-            use_cuda_graph=use_cuda_graph,
-            anti_loop_guard=anti_loop_guard,
-            stop_on_svg_close=True,
-        )
-
-        svg_text, was_repaired = extract_and_repair_svg(raw_text, repair=repair_incomplete_svg)
         pad_box: Optional[PadBox] = encoded.get("pad_box") if auto_crop_viewbox else None
-        if pad_box is not None:
-            svg_text = unpad_and_clean_svg(svg_text, pad_box=pad_box, strip_gray_bg=True, round_decimals=-1)
+        live = LiveSVGStream(model.tokenizer, cls.hidden.unique_id if cls.hidden is not None else None, pad_box=pad_box)
+        live.start()
+        try:
+            raw_text, stats = _decode_embeds(
+                model,
+                encoded["embeds"],
+                prompt=prompt,
+                max_new_tokens=max_new_tokens,
+                temperature=eff_temp,
+                top_p=eff_top_p,
+                top_k=top_k,
+                seed=seed,
+                speculative_mode=speculative_decoding,
+                use_cuda_graph=use_cuda_graph,
+                anti_loop_guard=anti_loop_guard,
+                stop_on_svg_close=True,
+                token_callback=live if live.active else None,
+            )
+
+            svg_text, was_repaired = extract_and_repair_svg(raw_text, repair=repair_incomplete_svg)
+            if pad_box is not None:
+                svg_text = unpad_and_clean_svg(svg_text, pad_box=pad_box, strip_gray_bg=True, round_decimals=-1)
+        except BaseException:
+            live.finish(None, 0, "error")
+            raise
+        live.finish(svg_text, stats.generated_tokens, stats.stopped_reason)
 
         info = stats.to_dict()
         info["was_repaired"] = was_repaired

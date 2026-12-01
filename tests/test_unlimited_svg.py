@@ -591,6 +591,62 @@ class TestUnlimitedSVGCPU(unittest.TestCase):
             hits = [ln for ln in path.read_text(encoding="utf-8").splitlines() if pattern.search(ln)]
             self.assertEqual(hits, [], f"{path.name} manages VRAM by hand: {hits}")
 
+    def test_live_svg_stream_sends_clean_contiguous_deltas(self):
+        from types import SimpleNamespace
+
+        from unlimited_svg.live_preview import EVENT, LiveSVGStream
+
+        class Server:
+            def __init__(self, client_id):
+                self.client_id, self.last_node_id, self.sent = client_id, "7", []
+
+            def send_sync(self, event, data, sid=None):
+                self.sent.append((event, dict(data), sid))
+
+        # Byte-level stand-in: one token per UTF-8 byte, so multi-byte characters split.
+        byte_tok = SimpleNamespace(decode=lambda ids, skip_special_tokens=False: bytes(ids).decode("utf-8", errors="replace"))
+        text = '<svg viewBox="0 0 8 8"><text>Héllo 日本 ✓</text><path d="M1 2"/></svg>'
+        ids = list(text.encode("utf-8"))
+
+        srv = Server("client-a")
+        live = LiveSVGStream(byte_tok, "7", min_interval=0.0, server=srv)
+        live.start()
+        generated: list[int] = []
+        for i in range(0, len(ids), 3):
+            generated.extend(ids[i : i + 3])
+            live(generated)
+        live.finish(text, len(ids), "svg_close")
+
+        kinds = [d["kind"] for _, d, _ in srv.sent]
+        self.assertEqual(kinds[0], "start")
+        self.assertEqual(kinds[-1], "done")
+        self.assertTrue(all(e == EVENT and sid == "client-a" and d["node"] == "7" for e, d, sid in srv.sent))
+        deltas = [d for _, d, _ in srv.sent if d["kind"] == "delta"]
+        streamed, offset = "", 0
+        for d in deltas:
+            self.assertEqual(d["offset"], offset)
+            self.assertNotIn("�", d["text"])
+            streamed += d["text"]
+            offset += len(d["text"])
+        self.assertEqual(streamed, text)
+        self.assertFalse(live.active)
+
+        # No client attached (API run, tests): nothing is sent and the engine gets no callback.
+        quiet = Server(None)
+        idle = LiveSVGStream(byte_tok, "7", server=quiet)
+        idle.start()
+        idle(ids)
+        idle.finish(text, len(ids), "svg_close")
+        self.assertFalse(idle.active)
+        self.assertEqual(quiet.sent, [])
+
+        # Throttled: within min_interval only the start event goes out.
+        slow_srv = Server("client-b")
+        slow = LiveSVGStream(byte_tok, "7", min_interval=60.0, server=slow_srv)
+        slow.start()
+        slow(ids)
+        self.assertEqual([d["kind"] for _, d, _ in slow_srv.sent], ["start"])
+
     def test_loop_watchdog_matches_block_reference(self):
         # The watchdog runs on the host between GPU decode steps, so it uses a fast pre-check;
         # it must flag exactly what the plain "last R blocks of period p are equal" rule flags.
@@ -889,6 +945,66 @@ class TestUnlimitedSVGCUDA(unittest.TestCase):
                 )
                 del handle
                 mm.unload_all_models()
+
+    def test_pinned_run_unpins_when_kv_growth_needs_room(self):
+        # The whole-decoder pin is sized for the starting KV tier. When a later growth cannot get
+        # memory while pinned, the engine must release the pin and keep decoding (not stop early),
+        # producing what an unpinned run with the same KV tiers produces.
+        from unittest import mock
+
+        import unlimited_svg.engine as engine
+        from unlimited_svg.kv_cache import TieredKVCache
+        from unlimited_svg.svg_utils import prepare_image_for_deepencoder
+
+        dev = torch.device("cuda")
+        with tempfile.TemporaryDirectory() as td:
+            src, out = Path(td) / "src", Path(td) / "out"
+            _make_tiny_raw_checkpoint(src)
+            out_file = out / _Q_MOD.VARIANT_FILENAMES["hybrid_w4a8"]
+            _Q_MOD.build_variant(source_dir=src, output_path=out_file, variant="hybrid_w4a8", devices=[dev], use_pure=True)
+            handle = load_unlimited_svg_model(
+                str(out_file), compute_dtype=torch.bfloat16, kv_dtype="bf16", device_strategy="full_gpu"
+            )
+            img_t, _ = prepare_image_for_deepencoder(torch.rand((1, 64, 64, 3)), target_size=64)
+            handle.load_vision(64)
+            vis = handle.vision.encode_image(img_t.to(device=dev, dtype=torch.bfloat16), use_triton=True)
+            handle.load_decoder(64)
+            vis = vis.to(device=dev, dtype=torch.bfloat16)
+
+            def small_tiers(required, max_capacity):
+                return min(max_capacity, (required + 127) // 128 * 128)
+
+            kwargs = dict(
+                max_new_tokens=160, temperature=0.0, kv_dtype="bf16", speculative_mode="off",
+                use_triton_moe=True, anti_loop_guard=False, stop_on_svg_close=False,
+            )
+            real_grow = TieredKVCache.grow
+            calls = {"grow": 0, "release": 0}
+
+            def grow_oom_once(cache, new_cap):
+                calls["grow"] += 1
+                if calls["grow"] == 1:
+                    raise torch.cuda.OutOfMemoryError("synthetic KV growth OOM")
+                return real_grow(cache, new_cap)
+
+            def release_pin():
+                calls["release"] += 1
+
+            with torch.inference_mode(), mock.patch.object(engine, "INITIAL_KV_NEW_TOKENS", 16), \
+                    mock.patch.object(engine, "pick_capacity_tier", side_effect=small_tiers):
+                ref_text, ref_stats = engine._generate(handle.model, handle.tokenizer, vis, use_cuda_graph=False, **kwargs)
+                with mock.patch.object(TieredKVCache, "grow", grow_oom_once):
+                    text, stats = engine._generate(
+                        handle.model, handle.tokenizer, vis, use_cuda_graph=True, static_weights=True,
+                        release_pin=release_pin, **kwargs,
+                    )
+
+        self.assertEqual(calls["release"], 1)
+        self.assertTrue(stats.used_cuda_graph)  # whole-model graphs ran before the switch
+        self.assertGreaterEqual(calls["grow"], 2)
+        self.assertNotEqual(stats.stopped_reason, "out_of_memory")
+        self.assertEqual(stats.generated_tokens, ref_stats.generated_tokens)
+        self.assertEqual(text, ref_text)
 
     def test_cuda_malloc_async_cudagraph_with_triton_and_cpu_embed(self):
         """Regression test: ComfyUI's default --cuda-malloc (cudaMallocAsync) + Triton + CUDAGraph."""
