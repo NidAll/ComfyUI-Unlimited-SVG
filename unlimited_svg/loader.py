@@ -63,6 +63,15 @@ class UnlimitedSVGTokenizer:
         self._tok = Tokenizer.from_str(tokenizer_json_str)
         self.bos_token_id = bos_token_id
         self.eos_token_id = eos_token_id
+        self._close_angle_ids: Optional[frozenset[int]] = None
+
+    @property
+    def close_angle_ids(self) -> frozenset[int]:
+        """Set of all token IDs whose vocabulary string contains `>` (for fast `</svg>` stop checks)."""
+        if self._close_angle_ids is None:
+            vocab = self._tok.get_vocab()
+            self._close_angle_ids = frozenset(tid for piece, tid in vocab.items() if ">" in piece)
+        return self._close_angle_ids
 
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
         return self._tok.encode(text, add_special_tokens=add_special_tokens).ids

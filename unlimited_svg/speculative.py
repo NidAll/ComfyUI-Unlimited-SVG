@@ -1,4 +1,4 @@
-"""Lossless SVG-tailored speculative decoding (suffix lookup + XML tag/attribute trie).
+"""Lossless SVG-tailored speculative decoding (O(1) rolling suffix lookup + token-ID SVG trie).
 
 Zero extra draft model, 100% mathematically lossless for greedy decoding and exact
 rejection sampling for stochastic decoding. Exploits the extreme structural repetition
@@ -8,7 +8,6 @@ in long-horizon SVG code (<path d="M, fill="#, stroke-width=", </g>, repeated mo
 from __future__ import annotations
 
 from collections import deque
-import re
 from typing import Optional
 
 import torch
@@ -16,139 +15,168 @@ import torch
 from .kv_cache import MAX_SPEC_ROWS
 
 
-# High-probability SVG XML continuations used as cold-start drafts before n-grams repeat.
-_SVG_SYNTAX_CONTINUATIONS: dict[str, tuple[str, ...]] = {
-    "<path": (' d="M', ' fill="', ' stroke="'),
-    "<rect": (' x="', ' width="'),
-    "<circle": (' cx="', ' r="'),
-    "<ellipse": (' cx="',),
-    "<line": (' x1="',),
-    "<polygon": (' points="',),
-    "<polyline": (' points="',),
-    "<text": (' x="', ' font-family="'),
-    "<g": (' id="', ' transform="', ' fill="', ' opacity="'),
-    "<linearGradient": (' id="', ' x1="'),
-    "<radialGradient": (' id="', ' cx="'),
-    "<stop": (' offset="', ' stop-color="#'),
-    "stroke-": ('width="', 'linecap="', 'linejoin="', 'opacity="'),
-    "fill-": ('opacity="', 'rule="'),
-    "font-": ('size="', 'family="', 'weight="'),
-    "stop-": ('color="#', 'opacity="'),
-    "/>": ('\n  <path d="M', '\n  <rect x="', '\n</g>'),
-}
-
-_OPEN_TAG_RE = re.compile(r"<([a-zA-Z][\w:-]*)(?:\s[^>]*)?(?<!/)>")
-_CLOSE_TAG_RE = re.compile(r"</([a-zA-Z][\w:-]*)\s*>")
+# High-probability SVG snippets matching Unlimited-SVG's emitted formatting.
+# Tokenized once into a pure token-ID trie (zero per-step decode/regex overhead!).
+_SVG_TRIE_SNIPPETS: tuple[str, ...] = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ',
+    '" />\n  <path d="M',
+    ' />\n  <path d="M',
+    'Z" fill="#',
+    '" fill="none" stroke="#',
+    '" stroke-width="1" />\n  <path d="M',
+    '" stroke-width="2" />\n  <path d="M',
+    '" stroke-width="3" />\n  <path d="M',
+    '" fill="url(#',
+    '" fill-opacity="',
+    '" stroke-opacity="',
+    '" stroke-linecap="round" stroke-linejoin="round"',
+    '<linearGradient id="',
+    '<radialGradient id="',
+    '<stop offset="',
+    '" stop-color="#',
+    '</linearGradient>\n',
+    '</radialGradient>\n',
+    '<g id="',
+    '<rect x="',
+    '<circle cx="',
+    '<ellipse cx="',
+    '<polygon points="',
+    '<polyline points="',
+    '<text x="',
+    '</g>\n</svg>',
+)
 
 
 class SVGDrafter:
-    """Fast O(1)-amortized draft proposer combining rolling n-gram suffix lookup and SVG syntax hints."""
+    """True O(1) draft proposer combining 2-slot rolling n-gram lookup and a token-ID SVG trie."""
 
     def __init__(
         self,
         tokenizer=None,
         mode: str = "auto_svg_ngram_trie",
-        max_draft: int = 6,
-        max_ngram: int = 5,
+        max_draft: int = 3,
+        max_ngram: int = 4,
         min_ngram: int = 2,
+        bucket_widths: bool = False,
     ):
         self.tokenizer = tokenizer
         self.mode = mode
         self.max_draft = min(max_draft, MAX_SPEC_ROWS - 1)
         self.max_ngram = max_ngram
         self.min_ngram = min_ngram
+        self.bucket_widths = bucket_widths
 
-        # Map n-gram tuple -> most recent index right after that n-gram in `history`.
-        self._ngram_pos: dict[tuple[int, ...], int] = {}
+        # Map n-gram tuple -> (latest_pos, prev_pos) right after that n-gram in `history`.
+        # Storing two slots gives O(1) exact lookup of the previous occurrence anywhere in
+        # the full 32K document with zero linear scanning!
+        self._ngram_pos: dict[tuple[int, ...], tuple[int, int]] = {}
         self.history: list[int] = []
-        self._syntax_token_cache: dict[str, list[int]] = {}
-        self._text_tail: str = ""
-        self._open_tags: list[str] = []
+        self._token_trie: dict[tuple[int, ...], list[int]] = {}
 
         if tokenizer is not None and mode == "auto_svg_ngram_trie":
-            for trigger, continuations in _SVG_SYNTAX_CONTINUATIONS.items():
-                for cont in continuations:
-                    if cont not in self._syntax_token_cache:
-                        ids = tokenizer.encode(cont, add_special_tokens=False)
-                        if ids:
-                            self._syntax_token_cache[cont] = list(ids[: self.max_draft])
+            for snippet in _SVG_TRIE_SNIPPETS:
+                ids = tokenizer.encode(snippet, add_special_tokens=False)
+                if not ids or len(ids) < 2:
+                    continue
+                for n in (3, 2):
+                    for i in range(len(ids) - n):
+                        key = tuple(ids[i : i + n])
+                        if key not in self._token_trie:
+                            self._token_trie[key] = list(ids[i + n : i + n + self.max_draft])
 
     def reset(self) -> None:
         self._ngram_pos.clear()
         self.history.clear()
-        self._text_tail = ""
-        self._open_tags.clear()
 
     def observe(self, token_ids: list[int]) -> None:
-        """Record newly committed tokens into the rolling suffix lookup table."""
+        """Record newly committed tokens into the O(1) rolling suffix lookup table."""
+        if not token_ids:
+            return
         start = len(self.history)
         self.history.extend(token_ids)
         end = len(self.history)
 
-        # Index all n-grams ending at each newly added position.
-        for pos in range(max(self.min_ngram, start + 1), end + 1):
-            for n in range(self.min_ngram, min(self.max_ngram, pos) + 1):
-                key = tuple(self.history[pos - n : pos])
-                self._ngram_pos[key] = pos
+        hist = self.history
+        ngram_pos = self._ngram_pos
+        min_n = self.min_ngram
+        max_n = self.max_ngram
 
-        if self.mode == "auto_svg_ngram_trie" and self.tokenizer is not None and token_ids:
-            chunk = self.tokenizer.decode(token_ids, skip_special_tokens=False)
-            self._text_tail = (self._text_tail + chunk)[-96:]
-            for m in _OPEN_TAG_RE.finditer(chunk):
-                self._open_tags.append(m.group(1))
-                if len(self._open_tags) > 64:
-                    self._open_tags.pop(0)
-            for m in _CLOSE_TAG_RE.finditer(chunk):
-                tag = m.group(1)
-                if self._open_tags and self._open_tags[-1] == tag:
-                    self._open_tags.pop()
+        for pos in range(max(min_n, start + 1), end + 1):
+            hi_n = max_n if pos >= max_n else pos
+            for n in range(min_n, hi_n + 1):
+                key = tuple(hist[pos - n : pos])
+                old = ngram_pos.get(key)
+                if old is None:
+                    ngram_pos[key] = (pos, -1)
+                elif old[0] != pos:
+                    ngram_pos[key] = (pos, old[0])
 
     def propose(self, max_len: Optional[int] = None) -> list[int]:
-        """Propose up to `max_len` draft tokens (strictly without mutating model state)."""
+        """Propose up to `max_len` draft tokens in O(1) time without mutating model state."""
         if self.mode == "off":
             return []
         limit = min(self.max_draft, max_len) if max_len is not None else self.max_draft
         if limit <= 0:
             return []
 
-        hist_len = len(self.history)
-        # 1) Longest-match rolling suffix lookup (highest acceptance rate on repeating SVG structures).
-        for n in range(min(self.max_ngram, hist_len), self.min_ngram - 1, -1):
-            key = tuple(self.history[hist_len - n : hist_len])
-            # Look up a *previous* occurrence (pos < hist_len) that has continuation tokens after it.
-            prev_pos = self._find_previous_occurrence(key, hist_len)
-            if prev_pos is not None and prev_pos < hist_len:
-                draft = self.history[prev_pos : min(prev_pos + limit, hist_len)]
-                if draft:
-                    return draft
+        hist = self.history
+        hist_len = len(hist)
+        ngram_pos = self._ngram_pos
 
-        # 2) Cold-start SVG XML tag-stack & attribute trie.
-        if self.mode == "auto_svg_ngram_trie" and self.tokenizer is not None and self._text_tail:
-            if self._text_tail.endswith("</") and self._open_tags:
-                closing = f"{self._open_tags[-1]}>"
-                ids = self.tokenizer.encode(closing, add_special_tokens=False)
-                if ids:
-                    return list(ids[:limit])
-            for trigger, continuations in _SVG_SYNTAX_CONTINUATIONS.items():
-                if self._text_tail.endswith(trigger):
-                    ids = self._syntax_token_cache.get(continuations[0])
-                    if ids:
-                        return list(ids[:limit])
+        if self.bucket_widths:
+            # Confidence-tiered bucketed drafting targeting CUDA graph widths {1, 2, 4}:
+            # - High-confidence 3/4-gram or SVG token-trie match -> draft up to 3 (M=4)
+            # - Medium-confidence 2-gram match -> draft 1 (M=2)
+            # - No match -> [] (M=1)
+            for n in range(min(self.max_ngram, hist_len), 2, -1):
+                entry = ngram_pos.get(tuple(hist[hist_len - n : hist_len]))
+                if entry is not None:
+                    prev_pos = entry[0] if entry[0] < hist_len else entry[1]
+                    if 0 <= prev_pos < hist_len:
+                        draft = hist[prev_pos : min(prev_pos + limit, hist_len)]
+                        if draft:
+                            return self._snap_bucket(draft, limit)
+
+            if self._token_trie:
+                for n in (3, 2):
+                    if hist_len >= n:
+                        cand = self._token_trie.get(tuple(hist[hist_len - n : hist_len]))
+                        if cand:
+                            return self._snap_bucket(cand[:limit], limit)
+
+            if hist_len >= 2:
+                entry = ngram_pos.get((hist[hist_len - 2], hist[hist_len - 1]))
+                if entry is not None:
+                    prev_pos = entry[0] if entry[0] < hist_len else entry[1]
+                    if 0 <= prev_pos < hist_len:
+                        return [hist[prev_pos]]
+            return []
+
+        # Standard longest-match mode (honors arbitrary max_draft up to `limit`).
+        for n in range(min(self.max_ngram, hist_len), self.min_ngram - 1, -1):
+            entry = ngram_pos.get(tuple(hist[hist_len - n : hist_len]))
+            if entry is not None:
+                prev_pos = entry[0] if entry[0] < hist_len else entry[1]
+                if 0 <= prev_pos < hist_len:
+                    draft = hist[prev_pos : min(prev_pos + limit, hist_len)]
+                    if draft:
+                        return draft
+
+        if self._token_trie:
+            for n in (3, 2):
+                if hist_len >= n:
+                    cand = self._token_trie.get(tuple(hist[hist_len - n : hist_len]))
+                    if cand:
+                        return cand[:limit]
         return []
 
-    def _find_previous_occurrence(self, key: tuple[int, ...], current_end: int) -> Optional[int]:
-        pos = self._ngram_pos.get(key)
-        if pos is not None and pos < current_end:
-            return pos
-        # Backward scan over a bounded recent window (last 1024 tokens) if the latest entry equals current_end.
-        n = len(key)
-        window_start = max(0, current_end - 1024)
-        first = key[0]
-        hist = self.history
-        for i in range(current_end - n - 1, window_start - 1, -1):
-            if hist[i] == first and tuple(hist[i : i + n]) == key:
-                return i + n
-        return None
+    @staticmethod
+    def _snap_bucket(draft: list[int], limit: int) -> list[int]:
+        """Snap draft length to {1, 3} so verify widths strictly stay in {1, 2, 4}."""
+        d = draft[: min(3, limit)]
+        if len(d) == 2:
+            return d[:1]
+        return d
 
 
 class LoopWatchdog:
@@ -185,19 +213,11 @@ class LoopWatchdog:
         return False
 
 
-def verify_draft_greedy(
-    logits: torch.Tensor,
+def verify_draft_greedy_ids(
+    preds: list[int],
     draft_ids: list[int],
 ) -> tuple[list[int], int]:
-    """Lossless greedy verification of `draft_ids` against target `logits [1, K+1, V]`.
-
-    `logits[0, i]` predicts the token following `input_row[i]` (where row 0 is the last
-    committed token and rows 1..K are the K draft tokens).
-
-    Returns `(accepted_tokens, num_draft_accepted)`. Always emits at least 1 token
-    (the exact greedy token for row 0) and up to `K + 1` tokens if all K drafts match.
-    """
-    preds = torch.argmax(logits[0], dim=-1).tolist()
+    """Lossless greedy verification from pre-computed argmax token IDs."""
     accepted: list[int] = []
     matched = 0
     for i, d_tok in enumerate(draft_ids):
@@ -207,9 +227,17 @@ def verify_draft_greedy(
             matched += 1
         else:
             return accepted, matched
-    # All K draft tokens matched: also emit the bonus (K+1)-th token from the final row!
     accepted.append(preds[len(draft_ids)])
     return accepted, matched
+
+
+def verify_draft_greedy(
+    logits: torch.Tensor,
+    draft_ids: list[int],
+) -> tuple[list[int], int]:
+    """Lossless greedy verification of `draft_ids` against target `logits [1, K+1, V]`."""
+    preds = torch.argmax(logits[0], dim=-1).tolist()
+    return verify_draft_greedy_ids(preds, draft_ids)
 
 
 def verify_draft_sampled(
@@ -220,12 +248,7 @@ def verify_draft_sampled(
     top_k: int,
     generator: torch.Generator,
 ) -> tuple[list[int], int]:
-    """Lossless stochastic verification (exact greedy-drafter rejection sampling).
-
-    Since our SVG drafter proposes deterministic candidates `d_i` (q(d_i)=1), accepting
-    `d_i` with probability `p(d_i)` and otherwise sampling from `normalize(max(0, p - e_{d_i}))`
-    reproduces the exact target distribution `p`!
-    """
+    """Lossless stochastic verification (exact greedy-drafter rejection sampling)."""
     if temperature <= 0.0:
         return verify_draft_greedy(logits, draft_ids)
 
@@ -242,15 +265,14 @@ def verify_draft_sampled(
             accepted.append(d_tok)
             matched += 1
         else:
-            # Residual distribution: zero out rejected draft token and renormalize.
             resid = p_row.clone()
             resid[d_tok] = 0.0
             total = resid.sum()
             if float(total.item()) > 1e-8:
                 resid = resid / total
-                tok = int(torch.multinomial(resid, num_samples=1, generator=generator).item())
             else:
-                tok = d_tok
+                resid = p_row
+            tok = int(torch.multinomial(resid, num_samples=1, generator=generator).item())
             accepted.append(tok)
             return accepted, matched
 
@@ -259,17 +281,23 @@ def verify_draft_sampled(
     return accepted, matched
 
 
-def _filter_probs(logits: torch.Tensor, top_p: float = 1.0, top_k: int = 0) -> torch.Tensor:
-    if top_k > 0 and top_k < logits.shape[-1]:
-        vals, _ = torch.topk(logits, top_k, dim=-1)
-        thresh = vals[..., -1:].expand_as(logits)
-        logits = logits.masked_fill(logits < thresh, float("-inf"))
-    if top_p < 1.0:
-        sorted_logits, sorted_idx = torch.sort(logits, descending=True, dim=-1)
-        cum = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
-        remove = cum >= top_p
-        remove[..., 1:] = remove[..., :-1].clone()
-        remove[..., 0] = False
-        mask = torch.zeros_like(remove).scatter(-1, sorted_idx, remove)
-        logits = logits.masked_fill(mask, float("-inf"))
-    return torch.softmax(logits, dim=-1)
+def _filter_probs(logits_2d: torch.Tensor, top_p: float = 1.0, top_k: int = 0) -> torch.Tensor:
+    """Apply top-k / top-p (nucleus) filtering and return normalized FP32 probabilities."""
+    work = logits_2d
+    if top_k > 0 and top_k < work.shape[-1]:
+        vals, _ = torch.topk(work, top_k, dim=-1)
+        cutoff = vals[:, -1:]
+        work = work.masked_fill(work < cutoff, float("-inf"))
+
+    if 0.0 < top_p < 1.0:
+        sorted_logits, sorted_idx = torch.sort(work, descending=True, dim=-1)
+        sorted_probs = torch.softmax(sorted_logits, dim=-1)
+        cum_probs = torch.cumsum(sorted_probs, dim=-1)
+        remove = cum_probs > top_p
+        remove[:, 1:] = remove[:, :-1].clone()
+        remove[:, 0] = False
+        sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
+        work = torch.full_like(work, float("-inf"))
+        work.scatter_(-1, sorted_idx, sorted_logits)
+
+    return torch.softmax(work, dim=-1)

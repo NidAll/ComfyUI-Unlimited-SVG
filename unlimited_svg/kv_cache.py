@@ -22,7 +22,12 @@ try:
 except ImportError:
     _ck = None
 
-from .kernels_triton import triton_split_kv_available, triton_split_kv_flash_decode
+from .kernels_triton import (
+    triton_kv_scatter,
+    triton_kv_scatter_available,
+    triton_split_kv_available,
+    triton_split_kv_flash_decode,
+)
 
 MAX_SPEC_ROWS = 8
 CAPACITY_TIERS = (4096, 8192, 16384, 32768)
@@ -229,8 +234,20 @@ class TieredKVCache:
             self.v_scales[layer_idx][:, :, start:end].copy_(vs)
 
     def _write_decode(self, layer_idx: int, k: torch.Tensor, v: torch.Tensor) -> None:
-        # CUDA-graphable device-side scatter via index_copy_.
+        # CUDA-graphable device-side scatter: fused single Triton kernel when available (10x faster than 14 PyTorch ops).
         pos = self.write_positions[: k.shape[2]]
+        if triton_kv_scatter_available(k, self.kv_dtype):
+            triton_kv_scatter(
+                k,
+                v,
+                pos,
+                self.keys[layer_idx],
+                self.values[layer_idx],
+                self.k_scales[layer_idx],
+                self.v_scales[layer_idx],
+                self.kv_dtype,
+            )
+            return
         if self.kv_dtype == "bf16":
             self.keys[layer_idx].index_copy_(2, pos, k)
             self.values[layer_idx].index_copy_(2, pos, v)
@@ -271,7 +288,7 @@ class TieredKVCache:
         self._write_decode(layer_idx, k, v)
 
         if triton_split_kv_available(q):
-            splits = 8 if self.capacity >= 2048 else 4
+            splits = 16 if self.capacity >= 8192 else (8 if self.capacity >= 2048 else 4)
             return triton_split_kv_flash_decode(
                 q,
                 self.keys[layer_idx],

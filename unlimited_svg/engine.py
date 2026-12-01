@@ -20,10 +20,12 @@ from .speculative import (
     SVGDrafter,
     _filter_probs,
     verify_draft_greedy,
+    verify_draft_greedy_ids,
     verify_draft_sampled,
 )
 
 _LOGGER = logging.getLogger(__name__)
+_PBAR_BATCH_TOKENS = 32
 
 
 @dataclass
@@ -50,17 +52,17 @@ class GenerationStats:
         return {
             "prompt_tokens": self.prompt_tokens,
             "generated_tokens": self.generated_tokens,
-            "elapsed_s": round(self.elapsed_seconds, 3),
-            "prefill_s": round(self.prefill_seconds, 3),
-            "decode_s": round(self.decode_seconds, 3),
-            "tok_per_s": round(self.tokens_per_second, 2),
-            "spec_steps": self.speculative_steps,
-            "spec_proposed": self.speculative_proposed,
-            "spec_accepted": self.speculative_accepted,
-            "spec_accept_rate": round(accept_rate, 3),
+            "elapsed_seconds": round(self.elapsed_seconds, 3),
+            "prefill_seconds": round(self.prefill_seconds, 3),
+            "decode_seconds": round(self.decode_seconds, 3),
+            "tokens_per_second": round(self.tokens_per_second, 2),
+            "speculative_steps": self.speculative_steps,
+            "speculative_proposed": self.speculative_proposed,
+            "speculative_accepted": self.speculative_accepted,
+            "speculative_accept_rate": round(accept_rate, 3),
             "stopped_reason": self.stopped_reason,
             "kv_dtype": self.kv_dtype,
-            "cuda_graph": self.used_cuda_graph,
+            "used_cuda_graph": self.used_cuda_graph,
         }
 
 
@@ -70,16 +72,19 @@ def build_prompt_tokens(
     num_vision_tokens: int,
     prompt: str = DEFAULT_PROMPT,
 ) -> tuple[list[int], list[bool]]:
-    """Build exact upstream `<bos> ... <image>*N ...` token IDs and boolean image mask."""
+    """Build `[BOS] + text/image_placeholder` token sequence matching official Unlimited-SVG."""
+    if DEFAULT_IMAGE_TOKEN not in prompt:
+        prompt = f"{DEFAULT_IMAGE_TOKEN} {prompt}"
+
     splits = prompt.split(DEFAULT_IMAGE_TOKEN)
     token_ids: list[int] = [config.bos_token_id]
     image_mask: list[bool] = [False]
 
-    for idx, text_part in enumerate(splits):
-        if text_part:
-            encoded = tokenizer.encode(text_part, add_special_tokens=False)
-            token_ids.extend(encoded)
-            image_mask.extend([False] * len(encoded))
+    for idx, piece in enumerate(splits):
+        if piece:
+            ids = tokenizer.encode(piece, add_special_tokens=False)
+            token_ids.extend(ids)
+            image_mask.extend([False] * len(ids))
         if idx < len(splits) - 1:
             token_ids.extend([config.image_token_id] * num_vision_tokens)
             image_mask.extend([True] * num_vision_tokens)
@@ -88,7 +93,7 @@ def build_prompt_tokens(
 
 
 class _GraphBucket:
-    """Single captured CUDA graph for fixed decode/verify width `width` (`1..MAX_SPEC_ROWS`)."""
+    """Single captured CUDA graph for fixed decode/verify width `width` (`1, 2, 4`)."""
 
     def __init__(
         self,
@@ -100,14 +105,26 @@ class _GraphBucket:
         dtype: torch.dtype,
         use_triton_moe: bool,
         cpu_embed: bool,
+        greedy: bool = False,
     ):
         self.width = width
         self.device = device
         self.cpu_embed = cpu_embed
+        self.greedy = greedy
         self.input_ids = torch.zeros((1, width), dtype=torch.long, device=device)
         self.input_embeds = torch.zeros((1, width, model.config.hidden_size), dtype=dtype, device=device)
         self.pos_ids = torch.zeros((width,), dtype=torch.long, device=device)
-        self.logits = torch.zeros((1, width, model.config.vocab_size), dtype=dtype, device=device)
+        self.logits = None if greedy else torch.zeros((1, width, model.config.vocab_size), dtype=dtype, device=device)
+        self.argmax_ids = torch.zeros((1, width), dtype=torch.long, device=device) if greedy else None
+
+        # Pre-allocated pinned host staging buffers avoid per-step pageable transfers.
+        self._host_tok = torch.zeros((width,), dtype=torch.long)
+        if cpu_embed:
+            self._host_embeds = torch.empty((width, model.config.hidden_size), dtype=dtype, pin_memory=True)
+            self._host_ids = None
+        else:
+            self._host_embeds = None
+            self._host_ids = torch.empty((1, width), dtype=torch.long, pin_memory=True)
 
         def step():
             x = self.input_embeds if cpu_embed else model.model.embed_ids(self.input_ids, out_dtype=dtype, cpu_embed=False)
@@ -119,7 +136,11 @@ class _GraphBucket:
                 tree_mask=None,
                 use_triton_moe=use_triton_moe,
             )
-            self.logits.copy_(model.project_logits(h))
+            proj = model.project_logits(h)
+            if greedy:
+                torch.argmax(proj, dim=-1, out=self.argmax_ids)
+            else:
+                self.logits.copy_(proj)
 
         # Preserve cache contents across warmup + capture.
         saved_idx = kv_cache.index
@@ -142,21 +163,39 @@ class _GraphBucket:
         kv_cache.index = saved_idx
         kv_cache.kv_lengths.copy_(saved_len)
 
-    def replay(
+    def _prepare_inputs(self, model: UnlimitedSVGForCausalLM, tokens: list[int], kv_cache: TieredKVCache, dtype: torch.dtype) -> None:
+        kv_cache.prepare_step(self.width)
+        self.pos_ids.copy_(kv_cache.write_positions[: self.width])
+        if self.cpu_embed:
+            for i, t in enumerate(tokens):
+                self._host_tok[i] = t
+            rows = model.model.embed_tokens.host_rows(self._host_tok, out_dtype=dtype)
+            self._host_embeds.copy_(rows)
+            self.input_embeds[0].copy_(self._host_embeds, non_blocking=True)
+        else:
+            for i, t in enumerate(tokens):
+                self._host_ids[0, i] = t
+            self.input_ids.copy_(self._host_ids, non_blocking=True)
+
+    def replay_greedy(
+        self,
+        model: UnlimitedSVGForCausalLM,
+        tokens: list[int],
+        kv_cache: TieredKVCache,
+        dtype: torch.dtype,
+    ) -> list[int]:
+        self._prepare_inputs(model, tokens, kv_cache, dtype)
+        self.graph.replay()
+        return self.argmax_ids[0].tolist()
+
+    def replay_logits(
         self,
         model: UnlimitedSVGForCausalLM,
         tokens: list[int],
         kv_cache: TieredKVCache,
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        kv_cache.prepare_step(self.width)
-        self.pos_ids.copy_(kv_cache.write_positions[: self.width])
-        tok_tensor = torch.tensor([tokens], dtype=torch.long)
-        if self.cpu_embed:
-            rows = model.model.embed_tokens.host_rows(tok_tensor, out_dtype=dtype)
-            self.input_embeds.copy_(rows.to(self.device, non_blocking=True))
-        else:
-            self.input_ids.copy_(tok_tensor.to(self.device, non_blocking=True))
+        self._prepare_inputs(model, tokens, kv_cache, dtype)
         self.graph.replay()
         return self.logits
 
@@ -199,6 +238,7 @@ def run_unlimited_svg_generation(
     device = vision_embeds.device
     dtype = vision_embeds.dtype
     is_cuda = device.type == "cuda"
+    is_greedy = temperature <= 0.0
 
     # Build prompt IDs and scatter visual embeddings into `<image>` placeholder slots.
     num_vis = int(vision_embeds.shape[1])
@@ -241,15 +281,26 @@ def run_unlimited_svg_generation(
         torch.cuda.synchronize(device)
     t_prefill = time.perf_counter() - t_pre0
 
-    generator = torch.Generator(device=device).manual_seed(int(seed) & 0xFFFFFFFFFFFFFFFF) if temperature > 0.0 else None
+    generator = torch.Generator(device=device).manual_seed(int(seed) & 0xFFFFFFFFFFFFFFFF) if not is_greedy else None
     first_tok = _sample_single(first_logits, temperature, top_p, top_k, generator)
 
     generated: list[int] = [first_tok]
     eos_id = config.eos_token_id
-    drafter = SVGDrafter(tokenizer=tokenizer, mode=speculative_mode)
+    # Use bucketed widths {1, 2, 4} (max_draft=3): matches grouped MoE & limits graphs to 3 buckets!
+    drafter = SVGDrafter(
+        tokenizer=tokenizer,
+        mode=speculative_mode,
+        max_draft=3,
+        max_ngram=4,
+        min_ngram=2,
+        bucket_widths=True,
+    )
     drafter.observe([first_tok])
     watchdog = LoopWatchdog(enabled=anti_loop_guard)
     watchdog.update([first_tok])
+
+    # Only decode tail text to check `</svg>` when an emitted token actually contains `>`.
+    close_angle_ids: Optional[frozenset[int]] = getattr(tokenizer, "close_angle_ids", None) if stop_on_svg_close else None
 
     # Only capture graphs when all decoder weights are CUDA-resident, GPU graphs are allowed,
     # and MoE layers use the zero-sync Triton kernel (not Python .tolist() expert loops).
@@ -259,7 +310,6 @@ def run_unlimited_svg_generation(
         and is_cuda
         and not getattr(mm.args, "disable_cuda_graphs", False)
     )
-    # Check that MoE layers use the zero-sync Triton kernel before capturing a CUDA graph.
     if graph_ok:
         for layer in model.model.layers:
             if layer.is_moe:
@@ -295,6 +345,7 @@ def run_unlimited_svg_generation(
                     dtype=dtype,
                     use_triton_moe=use_triton_moe,
                     cpu_embed=cpu_embed,
+                    greedy=is_greedy,
                 )
             except Exception as exc:
                 _LOGGER.warning(
@@ -310,11 +361,8 @@ def run_unlimited_svg_generation(
             used_cuda_graph_any = True
         return g
 
-    def forward_step(tokens: list[int]) -> torch.Tensor:
+    def forward_step_eager(tokens: list[int]) -> torch.Tensor:
         w = len(tokens)
-        g = get_graph(w)
-        if g is not None:
-            return g.replay(model, tokens, kv_cache, dtype)
         kv_cache.prepare_step(w)
         pos = kv_cache.write_positions[:w]
         tok_t = torch.tensor([tokens], dtype=torch.long, device=device)
@@ -330,6 +378,7 @@ def run_unlimited_svg_generation(
 
     pbar = comfy.utils.ProgressBar(effective_max_new)
     pbar.update(1)
+    pbar_pending = 0
     if progress_callback is not None:
         progress_callback(1, effective_max_new)
 
@@ -337,7 +386,6 @@ def run_unlimited_svg_generation(
     spec_proposed = 0
     spec_accepted = 0
     stopped_reason = "max_tokens"
-    recent_text = tokenizer.decode([first_tok], skip_special_tokens=False)
 
     t_dec0 = time.perf_counter()
     try:
@@ -348,7 +396,7 @@ def run_unlimited_svg_generation(
                 mm.throw_exception_if_processing_interrupted()
 
                 remaining = effective_max_new - len(generated)
-                draft = drafter.propose(max_len=min(MAX_SPEC_ROWS - 1, remaining - 1)) if remaining > 1 else []
+                draft = drafter.propose(max_len=min(3, remaining - 1)) if remaining > 1 else []
                 step_width = 1 + len(draft)
 
                 # Grow KV cache tier if needed (invalidating graphs since backing pointers change).
@@ -358,29 +406,45 @@ def run_unlimited_svg_generation(
                         clear_graphs()
 
                 step_tokens = [generated[-1]] + draft
-                step_logits = forward_step(step_tokens)
+                g = get_graph(step_width)
 
-                if draft:
-                    spec_steps += 1
-                    spec_proposed += len(draft)
-                    if temperature <= 0.0:
-                        new_toks, matched = verify_draft_greedy(step_logits, draft)
+                if is_greedy and g is not None:
+                    preds = g.replay_greedy(model, step_tokens, kv_cache, dtype)
+                    if draft:
+                        spec_steps += 1
+                        spec_proposed += len(draft)
+                        new_toks, matched = verify_draft_greedy_ids(preds, draft)
+                        spec_accepted += matched
+                        kv_cache.advance(1 + matched)
                     else:
-                        new_toks, matched = verify_draft_sampled(
-                            step_logits,
-                            draft,
-                            temperature=temperature,
-                            top_p=top_p,
-                            top_k=top_k,
-                            generator=generator,
-                        )
-                    spec_accepted += matched
-                    # Commit the root token + matched draft tokens; rollback rejected tail.
-                    kv_cache.advance(1 + matched)
+                        new_toks = [preds[0]]
+                        kv_cache.advance(1)
                 else:
-                    tok = _sample_single(step_logits[0, 0], temperature, top_p, top_k, generator)
-                    new_toks = [tok]
-                    kv_cache.advance(1)
+                    step_logits = (
+                        g.replay_logits(model, step_tokens, kv_cache, dtype)
+                        if g is not None
+                        else forward_step_eager(step_tokens)
+                    )
+                    if draft:
+                        spec_steps += 1
+                        spec_proposed += len(draft)
+                        if is_greedy:
+                            new_toks, matched = verify_draft_greedy(step_logits, draft)
+                        else:
+                            new_toks, matched = verify_draft_sampled(
+                                step_logits,
+                                draft,
+                                temperature=temperature,
+                                top_p=top_p,
+                                top_k=top_k,
+                                generator=generator,
+                            )
+                        spec_accepted += matched
+                        kv_cache.advance(1 + matched)
+                    else:
+                        tok = _sample_single(step_logits[0, 0], temperature, top_p, top_k, generator)
+                        new_toks = [tok]
+                        kv_cache.advance(1)
 
                 # Truncate at EOS or budget limit.
                 hit_eos = False
@@ -395,25 +459,33 @@ def run_unlimited_svg_generation(
 
                 generated.extend(accepted_emit)
                 drafter.observe(accepted_emit)
-                pbar.update(len(accepted_emit))
-                if progress_callback is not None:
-                    progress_callback(len(generated), effective_max_new)
+                pbar_pending += len(accepted_emit)
+                if pbar_pending >= _PBAR_BATCH_TOKENS:
+                    pbar.update(pbar_pending)
+                    pbar_pending = 0
+                    if progress_callback is not None:
+                        progress_callback(len(generated), effective_max_new)
 
                 if hit_eos:
                     stopped_reason = "eos"
                     break
 
                 if stop_on_svg_close:
-                    piece = tokenizer.decode(accepted_emit, skip_special_tokens=False)
-                    recent_text = (recent_text + piece)[-32:]
-                    if "</svg>" in recent_text:
-                        stopped_reason = "svg_close"
-                        break
+                    check_now = close_angle_ids is None or any(t in close_angle_ids for t in accepted_emit)
+                    if check_now:
+                        tail_str = tokenizer.decode(generated[-8:], skip_special_tokens=False)
+                        if "</svg>" in tail_str:
+                            stopped_reason = "svg_close"
+                            break
 
                 if watchdog.update(accepted_emit):
                     stopped_reason = "anti_loop"
                     break
     finally:
+        if pbar_pending > 0:
+            pbar.update(pbar_pending)
+            if progress_callback is not None:
+                progress_callback(len(generated), effective_max_new)
         clear_graphs()
 
     if is_cuda:
