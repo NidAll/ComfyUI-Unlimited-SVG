@@ -271,6 +271,154 @@ class TestUnlimitedSVGCPU(unittest.TestCase):
         self.assertIsNotNone(found, "Notebook must embed QUANTIZE_SOURCE")
         self.assertEqual(found, script_text, "Notebook embedded quantize_unlimited_svg.py must be byte-identical to scripts/quantize_unlimited_svg.py")
 
+    def test_bundled_workflows_match_schemas_and_layout(self):
+        import asyncio
+        import nodes as comfy_nodes
+        from comfy_extras import (
+            nodes_image_compare,
+            nodes_images,
+            nodes_mask,
+            nodes_preview_any,
+            nodes_primitive,
+        )
+
+        # Build live schema map from our V3 nodes + stock ComfyUI nodes
+        from unlimited_svg.nodes import (
+            UnlimitedSVGEncodeImage,
+            UnlimitedSVGGenerate,
+            UnlimitedSVGLoader,
+            UnlimitedSVGPostProcess,
+            UnlimitedSVGRasterize,
+            UnlimitedSVGRegionTrace,
+        )
+
+        schemas = {}
+        for cls in (
+            UnlimitedSVGLoader,
+            UnlimitedSVGEncodeImage,
+            UnlimitedSVGGenerate,
+            UnlimitedSVGPostProcess,
+            UnlimitedSVGRasterize,
+            UnlimitedSVGRegionTrace,
+        ):
+            s = cls.define_schema()
+            schemas[s.node_id] = cls.GET_NODE_INFO_V1()
+
+        async def _collect():
+            for mod in (nodes_images, nodes_image_compare, nodes_mask, nodes_primitive):
+                ext = await mod.comfy_entrypoint()
+                for cls in await ext.get_node_list():
+                    s = cls.define_schema()
+                    schemas[s.node_id] = cls.GET_NODE_INFO_V1()
+
+        asyncio.run(_collect())
+        for nid, cls in (
+            ("LoadImage", comfy_nodes.LoadImage),
+            ("SaveImage", comfy_nodes.SaveImage),
+            ("PreviewImage", comfy_nodes.PreviewImage),
+            ("PreviewAny", nodes_preview_any.PreviewAny),
+        ):
+            inp = cls.INPUT_TYPES()
+            schemas[nid] = {
+                "input": inp,
+                "input_order": {k: list(v.keys()) for k, v in inp.items() if isinstance(v, dict)},
+                "output": [str(x) for x in cls.RETURN_TYPES],
+                "output_name": [str(x) for x in getattr(cls, "RETURN_NAMES", cls.RETURN_TYPES)],
+            }
+
+        widget_types = {"INT", "FLOAT", "BOOLEAN", "STRING", "COMBO", "MARKDOWN", "COLOR"}
+
+        def expected_widget_count(info):
+            order = info.get("input_order") or {}
+            count = 0
+            upload = False
+            for sec in ("required", "optional"):
+                specs = (info.get("input") or {}).get(sec) or {}
+                names = order.get(sec) or list(specs.keys())
+                for name in names:
+                    if name not in specs:
+                        continue
+                    sp = specs[name]
+                    t = "COMBO" if isinstance(sp[0], list) else str(sp[0])
+                    opts = sp[1] if len(sp) > 1 and isinstance(sp[1], dict) else {}
+                    if t in widget_types and not opts.get("forceInput"):
+                        count += 1
+                        if t == "INT" and (opts.get("control_after_generate") or name in ("seed", "noise_seed")):
+                            count += 1
+                        if any(opts.get(f) for f in ("image_upload", "video_upload", "audio_upload", "file_upload")):
+                            upload = True
+            if upload:
+                count += 1
+            return count
+
+        wf_dir = REPO_ROOT / "workflows"
+        wf_files = sorted(wf_dir.glob("*.json"))
+        self.assertGreaterEqual(len(wf_files), 5, "Expected at least 5 bundled workflows")
+
+        for wf_path in wf_files:
+            raw_text = wf_path.read_text(encoding="utf-8")
+            self.assertNotIn("/home/", raw_text, f"{wf_path.name} must not contain local home paths")
+            wf = json.loads(raw_text)
+            self.assertEqual(wf.get("version"), 0.4, f"{wf_path.name} must use LiteGraph v0.4")
+            node_map = {n["id"]: n for n in wf["nodes"]}
+            self.assertEqual(len(node_map), len(wf["nodes"]), f"Duplicate node IDs in {wf_path.name}")
+
+            # 1. Validate every node type, widget count, and LoadImage placeholder
+            for n in wf["nodes"]:
+                ntype = n["type"]
+                if ntype in ("MarkdownNote", "Reroute"):
+                    continue
+                self.assertIn(ntype, schemas, f"{wf_path.name}: unknown/non-core node type {ntype}")
+                info = schemas[ntype]
+                exp_w = expected_widget_count(info)
+                self.assertEqual(
+                    len(n.get("widgets_values") or []),
+                    exp_w,
+                    f"{wf_path.name}: node #{n['id']} ({ntype}) widgets_values len mismatch",
+                )
+                if ntype == "LoadImage":
+                    self.assertEqual(n["widgets_values"][0], "example.png")
+
+            # 2. Validate every link's endpoints, slots, bidirectional references, types, and direction
+            for lid, oid, oslot, tid, tslot, ltype in wf["links"]:
+                self.assertIn(oid, node_map, f"{wf_path.name}: link {lid} bad origin {oid}")
+                self.assertIn(tid, node_map, f"{wf_path.name}: link {lid} bad target {tid}")
+                src = node_map[oid]
+                dst = node_map[tid]
+                self.assertLess(oslot, len(src.get("outputs") or []), f"{wf_path.name}: link {lid} bad oslot")
+                self.assertLess(tslot, len(dst.get("inputs") or []), f"{wf_path.name}: link {lid} bad tslot")
+                out_def = src["outputs"][oslot]
+                in_def = dst["inputs"][tslot]
+                self.assertIn(lid, out_def.get("links") or [], f"{wf_path.name}: link {lid} missing from src outputs")
+                self.assertEqual(in_def.get("link"), lid, f"{wf_path.name}: link {lid} mismatch in dst inputs")
+                if out_def["type"] != "*" and in_def["type"] != "*":
+                    self.assertEqual(out_def["type"], in_def["type"], f"{wf_path.name}: link {lid} type mismatch")
+                    self.assertEqual(ltype, out_def["type"], f"{wf_path.name}: link {lid} declared type mismatch")
+                # Left-to-right flow (no backward wires)
+                self.assertLessEqual(
+                    src["pos"][0] + src["size"][0],
+                    dst["pos"][0],
+                    f"{wf_path.name}: backward wire on link {lid} ({oid}->{tid})",
+                )
+
+            # 3. Validate zero node overlaps (including 30px header bar)
+            nlist = wf["nodes"]
+            for i in range(len(nlist)):
+                a = nlist[i]
+                th_a = 0 if a["type"] == "Reroute" else 30
+                ax1, ay1 = a["pos"][0], a["pos"][1] - th_a
+                ax2, ay2 = a["pos"][0] + a["size"][0], a["pos"][1] + a["size"][1]
+                for j in range(i + 1, len(nlist)):
+                    b = nlist[j]
+                    th_b = 0 if b["type"] == "Reroute" else 30
+                    bx1, by1 = b["pos"][0], b["pos"][1] - th_b
+                    bx2, by2 = b["pos"][0] + b["size"][0], b["pos"][1] + b["size"][1]
+                    overlaps = ax1 < bx2 and ax2 > bx1 and ay1 < by2 and ay2 > by1
+                    self.assertFalse(
+                        overlaps,
+                        f"{wf_path.name}: node #{a['id']} ({a['type']}) overlaps #{b['id']} ({b['type']})",
+                    )
+
     def test_pure_codecs_match_comfy_kitchen(self):
         import comfy_kitchen as ck
         from comfy_kitchen.tensor import AsymW4A8Int8Layout, TensorWiseINT8Layout

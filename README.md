@@ -26,6 +26,16 @@ Native, high-speed ComfyUI V3 custom node pack for **Baidu Unlimited-SVG** (`bai
 - **Render & Compare SVG** (`UnlimitedSVGRasterize`) — Rasterizes SVG to crisp `IMAGE` + `MASK` (`resvg-py` or `cairosvg`) and optionally computes PSNR/SSIM + visual diff heatmap against a reference image.
 - **Region Trace to Master SVG** (`UnlimitedSVGRegionTrace`) — Traces masked crops at full DeepEncoder resolution and composites them into a grouped `<g id="...">` master SVG with namespaced `<defs>` IDs.
 
+## Workflows
+
+Five organized, drag-and-drop workflows live under [`workflows/`](workflows/README.md) (built exclusively with core ComfyUI nodes + `ComfyUI-Unlimited-SVG`):
+
+1. [`01_basic_image_to_svg.json`](workflows/01_basic_image_to_svg.json) — Minimal quickstart Image → SVG + live throughput stats (`hybrid_w4a8`).
+2. [`02_technical_cad_clean_and_qa.json`](workflows/02_technical_cad_clean_and_qa.json) — Deterministic CAD / chart / UI vectorization (`T=0.0`, 24K tokens), coordinate cleanup, and bypassable raster QA + PSNR/diff heatmap (`quality_w6a8`).
+3. [`03_cached_encoder_style_comparison.json`](workflows/03_cached_encoder_style_comparison.json) — Encode image once (`UnlimitedSVGEncodeImage`) and compare two parallel decoding presets/seeds side by side with zero vision re-encoding.
+4. [`04_region_trace_master_svg.json`](workflows/04_region_trace_master_svg.json) — Mask-guided region tracing (MaskEditor or batched SAM `[N, H, W]` masks) composited into a layered master SVG.
+5. [`05_svg_cleanup_and_split_layers.json`](workflows/05_svg_cleanup_and_split_layers.json) — Standalone SVG utility (no model needed): strip gray padding, round decimals, split `paths_only` vs `text_only`, and export a 2048px transparent PNG + alpha mask.
+
 ## Quantization on Kaggle (2× T4) & Hugging Face Upload
 
 Open [`notebooks/kaggle_quantize_unlimited_svg.ipynb`](notebooks/kaggle_quantize_unlimited_svg.ipynb) on Kaggle (`GPU T4 x2`, Internet On, `HF_TOKEN` secret), set `HF_REPO_ID`, and click **Run All** to build and push all four checkpoints:
