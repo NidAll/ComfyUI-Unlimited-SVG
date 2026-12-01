@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.safetensors
+*.bin
+*.pt
+*.svg
+*.png
+!assets/*.png
+.ipynb_checkpoints/

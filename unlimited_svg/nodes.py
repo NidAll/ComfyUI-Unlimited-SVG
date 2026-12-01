@@ -1,0 +1,465 @@
+"""ComfyUI V3 nodes for Unlimited-SVG."""
+
+from __future__ import annotations
+
+from io import BytesIO
+import json
+from typing import Optional
+
+import torch
+
+import comfy.model_management as mm
+from comfy_api.latest import io
+
+from .config import DEFAULT_PROMPT
+from .engine import run_unlimited_svg_generation
+from .loader import (
+    UnlimitedSVGHandle,
+    list_unlimited_svg_models,
+    load_unlimited_svg_model,
+    register_model_folders,
+    resolve_model_path,
+)
+from .svg_utils import (
+    PadBox,
+    compare_raster_images,
+    composite_region_svgs,
+    count_svg_elements,
+    extract_and_repair_svg,
+    prepare_image_for_deepencoder,
+    rasterize_svg,
+    unpad_and_clean_svg,
+)
+
+register_model_folders()
+
+UnlimitedSVGModelIO = io.Custom("UNLIMITED_SVG_MODEL")
+SVGVisionEmbedsIO = io.Custom("SVG_VISION_EMBEDS")
+
+_COMPUTE_DTYPES: dict[str, Optional[torch.dtype]] = {
+    "auto": None,
+    "bfloat16": torch.bfloat16,
+    "float16": torch.float16,
+}
+
+_TASK_PRESETS: dict[str, tuple[float, float, int]] = {
+    # (temperature, top_p, recommended_max_tokens_hint_unused)
+    "custom": (-1.0, -1.0, 0),
+    "technical_cad_chart (T=0.0)": (0.0, 1.0, 24576),
+    "ui_icon_logo (T=0.1)": (0.1, 0.95, 16384),
+    "illustration_anime (T=0.45)": (0.45, 0.95, 20480),
+    "natural_photo_scene (T=0.65)": (0.65, 0.95, 24576),
+}
+
+
+def _svg_string_to_io(svg_text: str) -> io.SVG.Type:
+    return io.SVG.Type([BytesIO(svg_text.encode("utf-8"))])
+
+
+def _io_svg_to_string(svg_obj: io.SVG.Type) -> str:
+    if not svg_obj.data:
+        return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2048 2048"></svg>'
+    buf = svg_obj.data[0]
+    pos = buf.tell()
+    buf.seek(0)
+    raw = buf.read()
+    buf.seek(pos)
+    return raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+
+
+def _encode_single_image(
+    handle: UnlimitedSVGHandle,
+    image: torch.Tensor,
+    resolution: int = 2048,
+    use_triton: bool = True,
+) -> dict:
+    device = mm.get_torch_device()
+    img_t, pad_box = prepare_image_for_deepencoder(image, target_size=resolution)
+    handle.prepare_vision(device)
+    vision_embeds = handle.model.model.encode_image(
+        img_t.to(device=device, dtype=handle.compute_dtype),
+        use_triton=use_triton,
+    )
+    embeds_cpu = vision_embeds.detach().cpu()
+    handle.offload_vision()
+    return {"embeds": embeds_cpu, "pad_box": pad_box, "resolution": resolution}
+
+
+class UnlimitedSVGLoader(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="UnlimitedSVGLoader",
+            display_name="Load Unlimited-SVG Model",
+            category="loaders/svg",
+            description="Load a single-file native Unlimited-SVG checkpoint (Hybrid W4A8, Quality W6A8, INT8 ConvRot, or BF16) or raw baidu/Unlimited-SVG safetensors.",
+            inputs=[
+                io.Combo.Input(
+                    "model_name",
+                    options=list_unlimited_svg_models() or ["(place .safetensors in models/unlimited_svg/)"],
+                    tooltip="Unlimited-SVG .safetensors checkpoint in models/unlimited_svg/ (or models/text_encoders/).",
+                ),
+                io.Combo.Input(
+                    "compute_dtype",
+                    options=["auto", "bfloat16", "float16"],
+                    default="auto",
+                ),
+                io.Combo.Input(
+                    "kv_cache_dtype",
+                    options=["auto", "int8", "fp8_e4m3", "bf16"],
+                    default="auto",
+                    tooltip="'auto' picks INT8 KV cache on <=6 GB VRAM GPUs (halves 32K KV VRAM & bandwidth) and BF16 on larger GPUs.",
+                ),
+                io.Combo.Input(
+                    "moe_kernel",
+                    options=["auto_fused_triton", "comfy_kitchen", "eager_dequant"],
+                    default="auto_fused_triton",
+                    tooltip="GPU-indexed fused Triton 6-expert MoE kernel enables full-model CUDA graphs with zero CPU-GPU sync.",
+                ),
+                io.Combo.Input(
+                    "device_strategy",
+                    options=["auto_vram", "lowvram_cpu_embed", "full_gpu", "keep_vision_loaded"],
+                    default="auto_vram",
+                    tooltip="Controls vision offloading after prefill and CPU-resident embed_tokens on low-VRAM GPUs.",
+                ),
+            ],
+            outputs=[UnlimitedSVGModelIO.Output(display_name="model")],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        model_name: str,
+        compute_dtype: str = "auto",
+        kv_cache_dtype: str = "auto",
+        moe_kernel: str = "auto_fused_triton",
+        device_strategy: str = "auto_vram",
+    ):
+        if compute_dtype not in _COMPUTE_DTYPES:
+            raise ValueError(f"Unsupported compute_dtype: {compute_dtype!r}")
+        path = resolve_model_path(model_name)
+        handle = load_unlimited_svg_model(
+            path,
+            compute_dtype=_COMPUTE_DTYPES[compute_dtype],
+            kv_dtype=kv_cache_dtype,
+            moe_kernel=moe_kernel,
+            device_strategy=device_strategy,
+        )
+        return io.NodeOutput(handle)
+
+
+class UnlimitedSVGEncodeImage(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="UnlimitedSVGEncodeImage",
+            display_name="Encode Image (Unlimited-SVG DeepEncoder)",
+            category="svg/unlimited_svg",
+            description="Run DeepEncoder once and cache the 1,057 visual embeddings + pad_box for rapid temperature/seed sweeps.",
+            inputs=[
+                UnlimitedSVGModelIO.Input("model"),
+                io.Image.Input("image"),
+                io.Combo.Input(
+                    "resolution",
+                    options=["2048", "1536", "1024"],
+                    default="2048",
+                    tooltip="2048 is the official full-detail global resolution (1,057 tokens); 1024 is a fast 4x-smaller icon mode.",
+                ),
+            ],
+            outputs=[SVGVisionEmbedsIO.Output(display_name="vision_embeds")],
+        )
+
+    @classmethod
+    def execute(cls, model: UnlimitedSVGHandle, image: torch.Tensor, resolution: str = "2048"):
+        res = int(resolution)
+        encoded = _encode_single_image(model, image, resolution=res, use_triton=True)
+        return io.NodeOutput(encoded)
+
+
+class UnlimitedSVGGenerate(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="UnlimitedSVGGenerate",
+            display_name="Image to SVG (Unlimited-SVG)",
+            category="svg/unlimited_svg",
+            description="Convert a raster image (or cached DeepEncoder embeddings) into clean, editable SVG using high-speed CUDA-graphed MoE decoding and lossless SVG speculative decoding.",
+            inputs=[
+                UnlimitedSVGModelIO.Input("model"),
+                io.Image.Input("image", optional=True),
+                SVGVisionEmbedsIO.Input("vision_embeds", optional=True),
+                io.Combo.Input(
+                    "task_preset",
+                    options=list(_TASK_PRESETS.keys()),
+                    default="technical_cad_chart (T=0.0)",
+                    tooltip="Task-tuned decoding preset. Pick 'custom' to use manual temperature/top_p values.",
+                ),
+                io.Int.Input("max_new_tokens", default=16384, min=64, max=30000, step=256),
+                io.Float.Input("temperature", default=0.0, min=0.0, max=2.0, step=0.05),
+                io.Float.Input("top_p", default=1.0, min=0.05, max=1.0, step=0.05),
+                io.Int.Input("top_k", default=0, min=0, max=200, step=1),
+                io.Int.Input("seed", default=0, min=0, max=0xFFFFFFFFFFFFFFFF),
+                io.Combo.Input(
+                    "resolution",
+                    options=["2048", "1536", "1024"],
+                    default="2048",
+                    tooltip="Used when `image` is connected directly (ignored when `vision_embeds` is provided).",
+                ),
+                io.Combo.Input(
+                    "speculative_decoding",
+                    options=["auto_svg_ngram_trie", "ngram_only", "off"],
+                    default="auto_svg_ngram_trie",
+                    tooltip="Lossless draft-model-free SVG speculative decoding (2-4x speedup with identical output).",
+                ),
+                io.Boolean.Input("use_cuda_graph", default=True),
+                io.Boolean.Input("auto_crop_viewbox", default=True, tooltip="Remove gray square letterbox from viewBox."),
+                io.Boolean.Input("repair_incomplete_svg", default=True, tooltip="Cleanly close open XML tags if max_new_tokens or anti-loop stops early."),
+                io.Boolean.Input("anti_loop_guard", default=True, tooltip="Stop early if degenerate repeating path loops occur on photos."),
+                io.String.Input("prompt", default=DEFAULT_PROMPT, multiline=False),
+            ],
+            outputs=[
+                io.SVG.Output(display_name="svg"),
+                io.String.Output(display_name="svg_code"),
+                io.String.Output(display_name="stats_json"),
+            ],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        model: UnlimitedSVGHandle,
+        image: Optional[torch.Tensor] = None,
+        vision_embeds: Optional[dict] = None,
+        task_preset: str = "technical_cad_chart (T=0.0)",
+        max_new_tokens: int = 16384,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        seed: int = 0,
+        resolution: str = "2048",
+        speculative_decoding: str = "auto_svg_ngram_trie",
+        use_cuda_graph: bool = True,
+        auto_crop_viewbox: bool = True,
+        repair_incomplete_svg: bool = True,
+        anti_loop_guard: bool = True,
+        prompt: str = DEFAULT_PROMPT,
+    ):
+        if vision_embeds is None and image is None:
+            raise ValueError("Connect either `image` or `vision_embeds` to UnlimitedSVGGenerate.")
+
+        preset_t, preset_p, _ = _TASK_PRESETS.get(task_preset, (-1.0, -1.0, 0))
+        eff_temp = temperature if preset_t < 0 else preset_t
+        eff_top_p = top_p if preset_p < 0 else preset_p
+
+        if vision_embeds is None:
+            encoded = _encode_single_image(model, image, resolution=int(resolution), use_triton=True)
+        else:
+            encoded = vision_embeds
+
+        device = mm.get_torch_device()
+        cpu_embed = model.prepare_decoder(device)
+        embeds_dev = encoded["embeds"].to(device=device, dtype=model.compute_dtype)
+
+        raw_text, stats = run_unlimited_svg_generation(
+            model=model.model,
+            tokenizer=model.tokenizer,
+            vision_embeds=embeds_dev,
+            prompt=prompt,
+            max_new_tokens=max_new_tokens,
+            temperature=eff_temp,
+            top_p=eff_top_p,
+            top_k=top_k,
+            seed=seed,
+            kv_dtype=model.kv_dtype,
+            speculative_mode=speculative_decoding,
+            use_cuda_graph=use_cuda_graph,
+            use_triton_moe=model._use_triton_moe(),
+            anti_loop_guard=anti_loop_guard,
+            stop_on_svg_close=True,
+            cpu_embed=cpu_embed,
+        )
+
+        svg_text, was_repaired = extract_and_repair_svg(raw_text, repair=repair_incomplete_svg)
+        pad_box: Optional[PadBox] = encoded.get("pad_box") if auto_crop_viewbox else None
+        if pad_box is not None:
+            svg_text = unpad_and_clean_svg(svg_text, pad_box=pad_box, strip_gray_bg=True, round_decimals=-1)
+
+        info = stats.to_dict()
+        info["was_repaired"] = was_repaired
+        info.update(count_svg_elements(svg_text))
+        return io.NodeOutput(_svg_string_to_io(svg_text), svg_text, json.dumps(info, indent=2))
+
+
+class UnlimitedSVGPostProcess(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="UnlimitedSVGPostProcess",
+            display_name="Clean & Optimize SVG",
+            category="svg/unlimited_svg",
+            description="Repair XML, strip gray canvas backgrounds, round float coordinates, and filter paths or text layers.",
+            inputs=[
+                io.SVG.Input("svg", optional=True),
+                io.String.Input("svg_code", default="", multiline=True, optional=True),
+                io.Boolean.Input("strip_gray_bg", default=True),
+                io.Int.Input("round_decimals", default=2, min=-1, max=6, step=1, tooltip="-1 disables rounding."),
+                io.Combo.Input("element_filter", options=["all", "paths_only", "text_only"], default="all"),
+            ],
+            outputs=[
+                io.SVG.Output(display_name="svg"),
+                io.String.Output(display_name="svg_code"),
+                io.String.Output(display_name="info_json"),
+            ],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        svg: Optional[io.SVG.Type] = None,
+        svg_code: str = "",
+        strip_gray_bg: bool = True,
+        round_decimals: int = 2,
+        element_filter: str = "all",
+    ):
+        src = _io_svg_to_string(svg) if svg is not None else svg_code
+        if not src.strip():
+            raise ValueError("Provide either `svg` or `svg_code` to UnlimitedSVGPostProcess.")
+        repaired, was_repaired = extract_and_repair_svg(src, repair=True)
+        cleaned = unpad_and_clean_svg(
+            repaired,
+            pad_box=None,
+            strip_gray_bg=strip_gray_bg,
+            round_decimals=round_decimals,
+            element_filter=element_filter,
+        )
+        info = count_svg_elements(cleaned)
+        info["was_repaired"] = was_repaired
+        info["bytes_before"] = len(src.encode("utf-8"))
+        info["bytes_after"] = len(cleaned.encode("utf-8"))
+        return io.NodeOutput(_svg_string_to_io(cleaned), cleaned, json.dumps(info, indent=2))
+
+
+class UnlimitedSVGRasterize(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="UnlimitedSVGRasterize",
+            display_name="Render & Compare SVG",
+            category="svg/unlimited_svg",
+            description="Rasterize SVG to crisp high-resolution IMAGE + MASK and optionally compute SSIM/PSNR + visual diff heatmap against a reference image.",
+            inputs=[
+                io.SVG.Input("svg", optional=True),
+                io.String.Input("svg_code", default="", multiline=True, optional=True),
+                io.Int.Input("width", default=1024, min=64, max=8192, step=64),
+                io.Int.Input("height", default=0, min=0, max=8192, step=64, tooltip="0 preserves SVG aspect ratio."),
+                io.Combo.Input("background", options=["white", "transparent", "black", "gray"], default="white"),
+                io.Image.Input("reference_image", optional=True),
+            ],
+            outputs=[
+                io.Image.Output(display_name="image"),
+                io.Mask.Output(display_name="alpha_mask"),
+                io.Image.Output(display_name="diff_heatmap"),
+                io.String.Output(display_name="metrics_json"),
+            ],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        svg: Optional[io.SVG.Type] = None,
+        svg_code: str = "",
+        width: int = 1024,
+        height: int = 0,
+        background: str = "white",
+        reference_image: Optional[torch.Tensor] = None,
+    ):
+        src = _io_svg_to_string(svg) if svg is not None else svg_code
+        if not src.strip():
+            raise ValueError("Provide either `svg` or `svg_code` to UnlimitedSVGRasterize.")
+        img, mask = rasterize_svg(src, width=width, height=height, background=background)
+        if reference_image is not None:
+            heatmap, metrics = compare_raster_images(img, reference_image)
+        else:
+            heatmap = torch.zeros_like(img)
+            metrics = {}
+        return io.NodeOutput(img, mask, heatmap, json.dumps(metrics, indent=2))
+
+
+class UnlimitedSVGRegionTrace(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="UnlimitedSVGRegionTrace",
+            display_name="Region Trace to Master SVG",
+            category="svg/unlimited_svg",
+            description="Trace masked regions (e.g. from SAM or Layout AI) at full DeepEncoder resolution and composite them into a grouped master SVG.",
+            inputs=[
+                UnlimitedSVGModelIO.Input("model"),
+                io.Image.Input("image"),
+                io.Mask.Input("region_masks", tooltip="Batch of binary region masks [N, H, W] (one per object/panel)."),
+                io.Int.Input("crop_padding", default=16, min=0, max=256, step=4),
+                io.Int.Input("max_tokens_per_region", default=8192, min=256, max=30000, step=256),
+                io.Float.Input("temperature", default=0.0, min=0.0, max=2.0, step=0.05),
+                io.Int.Input("seed", default=0, min=0, max=0xFFFFFFFFFFFFFFFF),
+                io.Combo.Input("speculative_decoding", options=["auto_svg_ngram_trie", "ngram_only", "off"], default="auto_svg_ngram_trie"),
+            ],
+            outputs=[
+                io.SVG.Output(display_name="svg"),
+                io.String.Output(display_name="svg_code"),
+            ],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        model: UnlimitedSVGHandle,
+        image: torch.Tensor,
+        region_masks: torch.Tensor,
+        crop_padding: int = 16,
+        max_tokens_per_region: int = 8192,
+        temperature: float = 0.0,
+        seed: int = 0,
+        speculative_decoding: str = "auto_svg_ngram_trie",
+    ):
+        img = image[0] if image.ndim == 4 else image
+        h_img, w_img = int(img.shape[0]), int(img.shape[1])
+        masks = region_masks.unsqueeze(0) if region_masks.ndim == 2 else region_masks
+
+        regions_out: list[tuple[int, int, int, int, str, str]] = []
+        device = mm.get_torch_device()
+
+        for idx in range(int(masks.shape[0])):
+            m = masks[idx] > 0.5
+            ys, xs = torch.where(m)
+            if ys.numel() == 0:
+                continue
+            y0 = max(0, int(ys.min().item()) - crop_padding)
+            y1 = min(h_img, int(ys.max().item()) + 1 + crop_padding)
+            x0 = max(0, int(xs.min().item()) - crop_padding)
+            x1 = min(w_img, int(xs.max().item()) + 1 + crop_padding)
+            crop = img[y0:y1, x0:x1, :3].unsqueeze(0)
+
+            encoded = _encode_single_image(model, crop, resolution=2048, use_triton=True)
+            cpu_embed = model.prepare_decoder(device)
+            raw, _ = run_unlimited_svg_generation(
+                model=model.model,
+                tokenizer=model.tokenizer,
+                vision_embeds=encoded["embeds"].to(device=device, dtype=model.compute_dtype),
+                max_new_tokens=max_tokens_per_region,
+                temperature=temperature,
+                seed=seed + idx,
+                kv_dtype=model.kv_dtype,
+                speculative_mode=speculative_decoding,
+                use_cuda_graph=True,
+                use_triton_moe=model._use_triton_moe(),
+                cpu_embed=cpu_embed,
+            )
+            svg_piece, _ = extract_and_repair_svg(raw, repair=True)
+            svg_piece = unpad_and_clean_svg(svg_piece, pad_box=encoded["pad_box"], strip_gray_bg=True)
+            regions_out.append((x0, y0, x1 - x0, y1 - y0, svg_piece, f"region_{idx}"))
+
+        if not regions_out:
+            master = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w_img} {h_img}" width="{w_img}" height="{h_img}"></svg>'
+        else:
+            master = composite_region_svgs(w_img, h_img, regions_out)
+        return io.NodeOutput(_svg_string_to_io(master), master)

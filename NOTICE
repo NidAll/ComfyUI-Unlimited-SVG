@@ -1,0 +1,10 @@
+Native ComfyUI integration for Unlimited-SVG (MIT License).
+
+Model architecture, DeepEncoder (SAM ViT-B + CLIP-L/14 + linear projector),
+and DeepSeek-V2 non-MLA MoE decoder definitions are adapted from Baidu's
+Unlimited-SVG (https://huggingface.co/baidu/Unlimited-SVG, MIT License),
+which builds upon DeepSeek-OCR / DeepSeek-V2 (Apache-2.0 / MIT),
+Segment Anything (Apache-2.0), and OpenAI CLIP (MIT).
+
+No endorsement by Baidu, DeepSeek, Meta, OpenAI, Hugging Face, or Comfy-Org
+is implied.
