@@ -10,6 +10,7 @@ from typing import Any, Callable, Optional
 import torch
 
 import comfy.model_management as mm
+import comfy.model_prefetch
 import comfy.utils
 
 from .config import DEFAULT_IMAGE_TOKEN, DEFAULT_PROMPT, DEFAULT_STOP_STR, UnlimitedSVGConfig
@@ -111,24 +112,30 @@ class _GraphBucket:
         self.device = device
         self.cpu_embed = cpu_embed
         self.greedy = greedy
-        self.input_ids = torch.zeros((1, width), dtype=torch.long, device=device)
+        # Per-step inputs travel in ONE pinned host->device copy: [kv index, token ids...]. The
+        # graph derives the KV write positions and lengths from the index on the GPU, so a step
+        # costs one copy + one replay of host work while the GPU waits.
+        self._step = torch.zeros((1 + width,), dtype=torch.long, device=device)
+        self._host_step = torch.zeros((1 + width,), dtype=torch.long, pin_memory=True)
+        self._host_step_np = self._host_step.numpy()
+        self._row_offsets = torch.arange(MAX_SPEC_ROWS, dtype=torch.long, device=device)
         self.input_embeds = torch.zeros((1, width, model.config.hidden_size), dtype=dtype, device=device)
-        self.pos_ids = torch.zeros((width,), dtype=torch.long, device=device)
         self.logits = None if greedy else torch.zeros((1, width, model.config.vocab_size), dtype=dtype, device=device)
         self.argmax_ids = torch.zeros((1, width), dtype=torch.long, device=device) if greedy else None
 
-        # Pre-allocated pinned host staging buffers avoid per-step pageable transfers.
-        self._host_tok = torch.zeros((width,), dtype=torch.long)
         if cpu_embed:
+            self._host_tok = torch.zeros((width,), dtype=torch.long)
             self._host_embeds = torch.empty((width, model.config.hidden_size), dtype=dtype, pin_memory=True)
-            self._host_ids = None
-        else:
-            self._host_embeds = None
-            self._host_ids = torch.empty((1, width), dtype=torch.long, pin_memory=True)
 
         def step():
-            x = self.input_embeds if cpu_embed else model.model.embed_ids(self.input_ids, out_dtype=dtype, cpu_embed=False)
-            freqs_cis = rope_table.index_select(0, self.pos_ids)
+            index = self._step[:1]
+            torch.add(self._row_offsets, index, out=kv_cache.write_positions)
+            kv_cache.kv_lengths.copy_(index + width)
+            if cpu_embed:
+                x = self.input_embeds
+            else:
+                x = model.model.embed_ids(self._step[1:].view(1, width), out_dtype=dtype)
+            freqs_cis = rope_table.index_select(0, kv_cache.write_positions[:width])
             h = model.model.forward_decoder(
                 x,
                 freqs_cis=freqs_cis,
@@ -145,8 +152,9 @@ class _GraphBucket:
         # Preserve cache contents across warmup + capture.
         saved_idx = kv_cache.index
         saved_len = kv_cache.kv_lengths.clone()
-        kv_cache.prepare_step(width)
-        self.pos_ids.copy_(kv_cache.write_positions[:width])
+        self._host_step_np[:] = 0
+        self._host_step_np[0] = kv_cache.index
+        self._step.copy_(self._host_step)
 
         stream = torch.cuda.Stream(device)
         stream.wait_stream(torch.cuda.current_stream(device))
@@ -164,18 +172,16 @@ class _GraphBucket:
         kv_cache.kv_lengths.copy_(saved_len)
 
     def _prepare_inputs(self, model: UnlimitedSVGForCausalLM, tokens: list[int], kv_cache: TieredKVCache, dtype: torch.dtype) -> None:
-        kv_cache.prepare_step(self.width)
-        self.pos_ids.copy_(kv_cache.write_positions[: self.width])
+        # The previous step ended with a host sync, so the pinned buffer is free to rewrite.
+        host = self._host_step_np
+        host[0] = kv_cache.index
+        host[1 : 1 + len(tokens)] = tokens
         if self.cpu_embed:
-            for i, t in enumerate(tokens):
-                self._host_tok[i] = t
+            self._host_tok.numpy()[: len(tokens)] = tokens
             rows = model.model.embed_tokens.host_rows(self._host_tok, out_dtype=dtype)
             self._host_embeds.copy_(rows)
             self.input_embeds[0].copy_(self._host_embeds, non_blocking=True)
-        else:
-            for i, t in enumerate(tokens):
-                self._host_ids[0, i] = t
-            self.input_ids.copy_(self._host_ids, non_blocking=True)
+        self._step.copy_(self._host_step, non_blocking=True)
 
     def replay_greedy(
         self,
@@ -213,7 +219,128 @@ def _sample_single(
     return int(torch.multinomial(probs[0], num_samples=1, generator=generator).item())
 
 
+def _grow_kv_cache(
+    kv_cache: TieredKVCache,
+    new_cap: int,
+    device: torch.device,
+    free_memory: Optional[Callable[[int, torch.device], None]],
+) -> bool:
+    try:
+        kv_cache.grow(new_cap)
+        return True
+    except mm.OOM_EXCEPTION:
+        if free_memory is None:
+            return False
+    free_memory(kv_cache.bytes_for_capacity(new_cap), device)
+    try:
+        kv_cache.grow(new_cap)
+        return True
+    except mm.OOM_EXCEPTION:
+        _LOGGER.warning(
+            "Unlimited-SVG: not enough VRAM to grow the KV cache to %d tokens; stopping early "
+            "(lower max_new_tokens or use kv_cache_dtype=int8).",
+            new_cap,
+        )
+        return False
+
+
+def _triton_moe_ready(model: UnlimitedSVGForCausalLM, probe: torch.Tensor) -> bool:
+    """True when every MoE layer can use the zero-sync Triton kernel with the weights ComfyUI
+    hands out (cast context), so decode steps have no host syncs and can be graph-captured."""
+    from .kernels_triton import triton_moe_supported
+
+    for layer in model.model.layers:
+        if not layer.is_moe:
+            continue
+        gu, dn = layer.mlp.experts.gate_up_proj, layer.mlp.experts.down_proj
+        with gu._cast_bank(probe) as (gu_w, gu_b), dn._cast_bank(probe) as (dn_w, dn_b):
+            if gu_b is not None or dn_b is not None:
+                return False
+            if not triton_moe_supported(gu, dn, probe, gate_up_weight=gu_w, down_weight=dn_w):
+                return False
+    return True
+
+
+def _pin_resident_decoder(model: UnlimitedSVGForCausalLM, device: torch.device, dtype: torch.dtype) -> Optional[list]:
+    """Fault and pin every decoder weight in VRAM through ComfyUI's dynamic-VRAM prefetch API.
+
+    Pinned VBAR pages cannot be paged out, so weight addresses stay fixed until
+    `comfy.model_prefetch.cleanup_prefetched_modules` releases them, which makes the whole-model
+    CUDA graphs safe for this run. Returns the pinned modules, or None (nothing left pinned) when
+    the decoder does not fit as a whole; the caller then decodes layer by layer instead.
+    """
+    modules = [m for m in model.modules() if hasattr(m, "_v")]
+    if not modules:
+        return None
+    try:
+        comfy.model_prefetch.pin_modules(modules, device, dtype)
+        # pin_modules reports "fully faulted" only for weights that were already resident; a
+        # first run pages them in during this call. Every module having a VBAR slot that is now
+        # resolved means the whole decoder sits pinned in VRAM either way.
+        resident = all(
+            getattr(m, "_prefetch", None) is not None
+            and m._prefetch["signature"] is not None
+            and m._prefetch["resident"]
+            for m in modules
+        )
+    except mm.OOM_EXCEPTION:
+        resident = False
+    except BaseException:
+        comfy.model_prefetch.cleanup_prefetched_modules(model, modules)
+        raise
+    if not resident:
+        torch.cuda.synchronize(device)
+        comfy.model_prefetch.cleanup_prefetched_modules(model, modules)
+        return None
+    return modules
+
+
 def run_unlimited_svg_generation(
+    model: UnlimitedSVGForCausalLM,
+    tokenizer,
+    vision_embeds: torch.Tensor,
+    *args,
+    static_weights: bool = True,
+    dynamic_vram: bool = False,
+    pin_decoder: bool = True,
+    **kwargs,
+) -> tuple[str, GenerationStats]:
+    """Execute prefill + high-speed autoregressive SVG decoding on `vision_embeds [1, N_vis, D]`.
+
+    The caller makes the decoder resident through ComfyUI first. `cpu_embed=None` follows
+    ComfyUI's placement of the embedding table (host-row gather when it is not resident).
+    `static_weights` says whether decoder weights are guaranteed not to move during the run;
+    whole-model CUDA graphs are only captured when it is True. `free_memory(bytes, device)` is
+    called once to let ComfyUI free room when growing the KV cache runs out of memory.
+
+    `dynamic_vram` says the decoder is managed by ComfyUI's dynamic-VRAM patcher. When the whole
+    decoder fits (`pin_decoder`, decided by the caller from ComfyUI's free-memory accounting, and
+    confirmed by the pin itself), its weights are pinned for this run only and decoding takes the same
+    whole-model CUDA-graph path as a fully loaded classic patcher. Otherwise layers run through
+    ComfyUI's prefetch queue and width-1 steps use its per-layer CUDA graphs, which re-capture a
+    layer whenever its weights moved.
+    """
+    device = vision_embeds.device
+    pinned = None
+    if dynamic_vram and pin_decoder and device.type == "cuda":
+        pinned = _pin_resident_decoder(model, device, vision_embeds.dtype)
+    try:
+        return _generate(
+            model,
+            tokenizer,
+            vision_embeds,
+            *args,
+            static_weights=static_weights or pinned is not None,
+            dynamic_vram=dynamic_vram and pinned is None,
+            **kwargs,
+        )
+    finally:
+        if pinned is not None:
+            torch.cuda.synchronize(device)
+            comfy.model_prefetch.cleanup_prefetched_modules(model, pinned)
+
+
+def _generate(
     model: UnlimitedSVGForCausalLM,
     tokenizer,
     vision_embeds: torch.Tensor,
@@ -229,16 +356,22 @@ def run_unlimited_svg_generation(
     use_triton_moe: bool = True,
     anti_loop_guard: bool = True,
     stop_on_svg_close: bool = True,
-    cpu_embed: bool = False,
+    cpu_embed: Optional[bool] = None,
     progress_callback: Optional[Callable[[int, int], None]] = None,
+    static_weights: bool = True,
+    free_memory: Optional[Callable[[int, torch.device], None]] = None,
+    dynamic_vram: bool = False,
 ) -> tuple[str, GenerationStats]:
-    """Execute prefill + high-speed autoregressive SVG decoding on `vision_embeds [1, N_vis, D]`."""
+    """Prefill + decode; see `run_unlimited_svg_generation` for the residency contract."""
     t_start = time.perf_counter()
     config = model.config
     device = vision_embeds.device
     dtype = vision_embeds.dtype
     is_cuda = device.type == "cuda"
     is_greedy = temperature <= 0.0
+    if cpu_embed is None:
+        cpu_embed = model.model.embed_from_host(device)
+    prefetch = dynamic_vram and is_cuda
 
     # Build prompt IDs and scatter visual embeddings into `<image>` placeholder slots.
     num_vis = int(vision_embeds.shape[1])
@@ -248,7 +381,7 @@ def run_unlimited_svg_generation(
     effective_max_new = max(1, min(max_new_tokens, config.max_position_embeddings - prompt_len - 1))
 
     prompt_ids_t = torch.tensor([prompt_ids], dtype=torch.long, device=device)
-    inputs_embeds = model.model.embed_ids(prompt_ids_t, out_dtype=dtype, cpu_embed=cpu_embed).clone()
+    inputs_embeds = model.model.embed_ids(prompt_ids_t, out_dtype=dtype, from_host=cpu_embed).clone()
     img_mask_t = torch.tensor(image_mask_list, dtype=torch.bool, device=device)
     inputs_embeds[0, img_mask_t] = vision_embeds[0].to(device=device, dtype=dtype)
 
@@ -274,6 +407,7 @@ def run_unlimited_svg_generation(
         kv_cache=kv_cache,
         tree_mask=None,
         use_triton_moe=False,
+        prefetch=prefetch,
     )
     kv_cache.advance(prompt_len)
     first_logits = model.project_logits(h_pre[:, -1:])[0, 0]
@@ -308,17 +442,30 @@ def run_unlimited_svg_generation(
         use_cuda_graph
         and use_triton_moe
         and is_cuda
+        and static_weights
         and not getattr(mm.args, "disable_cuda_graphs", False)
     )
     if graph_ok:
-        for layer in model.model.layers:
-            if layer.is_moe:
-                from .kernels_triton import triton_moe_supported
+        graph_ok = _triton_moe_ready(model, torch.empty((1, config.hidden_size), dtype=dtype, device=device))
 
-                probe = torch.empty((1, config.hidden_size), dtype=dtype, device=device)
-                if not triton_moe_supported(layer.mlp.experts.gate_up_proj, layer.mlp.experts.down_proj, probe):
-                    graph_ok = False
-                    break
+    # Dynamic VRAM: weights may page, so use ComfyUI's per-layer graphs instead (width-1 steps;
+    # one graph per layer, so verify widths stay eager). Unsupported kernels fall back on error.
+    layer_graph_ok = (
+        prefetch
+        and use_cuda_graph
+        and use_triton_moe
+        and not graph_ok
+        and comfy.model_prefetch.malloc_graph_enabled(device)
+        and not getattr(mm.args, "disable_cuda_graphs", False)
+    )
+    layer_graph_io = None
+    layer_graph_logits = None
+    if layer_graph_ok:
+        layer_graph_io = (
+            torch.empty((1, 1, config.hidden_size), dtype=dtype, device=device),
+            torch.empty_like(rope_table[:1]),
+        )
+        layer_graph_logits = torch.empty((1, 1, config.vocab_size), dtype=dtype, device=device)
 
     graphs: dict[int, _GraphBucket] = {}
     used_cuda_graph_any = False
@@ -328,6 +475,10 @@ def run_unlimited_svg_generation(
             if is_cuda:
                 torch.cuda.synchronize(device)
             graphs.clear()
+        if prefetch:
+            # Drops per-layer graphs (they bake in KV-cache pointers) and unpins prefetched layers.
+            torch.cuda.synchronize(device)
+            comfy.model_prefetch.cleanup_prefetch_queues()
 
     def get_graph(width: int) -> Optional[_GraphBucket]:
         nonlocal graph_ok, used_cuda_graph_any
@@ -366,15 +517,62 @@ def run_unlimited_svg_generation(
         kv_cache.prepare_step(w)
         pos = kv_cache.write_positions[:w]
         tok_t = torch.tensor([tokens], dtype=torch.long, device=device)
-        x = model.model.embed_ids(tok_t, out_dtype=dtype, cpu_embed=cpu_embed)
+        x = model.model.embed_ids(tok_t, out_dtype=dtype, from_host=cpu_embed)
         h = model.model.forward_decoder(
             x,
             freqs_cis=rope_table.index_select(0, pos),
             kv_cache=kv_cache,
             tree_mask=None,
             use_triton_moe=use_triton_moe,
+            prefetch=prefetch,
         )
         return model.project_logits(h)
+
+    def forward_step_layer_graphs(token: int) -> torch.Tensor:
+        # One allocation-graph scope per step, as ComfyUI's own AR decoders do; outputs are copied
+        # into a buffer allocated outside the scope before it ends.
+        kv_cache.prepare_step(1)
+        pos = kv_cache.write_positions[:1]
+        comfy.model_prefetch.malloc_graph_begin(device)
+        try:
+            tok_t = torch.tensor([[token]], dtype=torch.long, device=device)
+            x = model.model.embed_ids(tok_t, out_dtype=dtype, from_host=cpu_embed)
+            h = model.model.forward_decoder(
+                x,
+                freqs_cis=rope_table.index_select(0, pos),
+                kv_cache=kv_cache,
+                tree_mask=None,
+                use_triton_moe=use_triton_moe,
+                prefetch=True,
+                graph_io=layer_graph_io,
+            )
+            layer_graph_logits.copy_(model.project_logits(h))
+            del x, h
+        except Exception:
+            comfy.model_prefetch.cleanup_malloc_graph()
+            raise
+        comfy.model_prefetch.malloc_graph_end()
+        return layer_graph_logits
+
+    def forward_step(tokens: list[int]) -> torch.Tensor:
+        nonlocal layer_graph_ok, used_cuda_graph_any
+        if layer_graph_ok and len(tokens) == 1:
+            try:
+                logits = forward_step_layer_graphs(tokens[0])
+                used_cuda_graph_any = True
+                return logits
+            except Exception as exc:
+                if isinstance(exc, (mm.OOM_EXCEPTION, mm.InterruptProcessingException)):
+                    raise
+                _LOGGER.warning(
+                    "Unlimited-SVG per-layer CUDA graphs failed (%s: %s); falling back to eager decode.",
+                    type(exc).__name__,
+                    exc,
+                    exc_info=True,
+                )
+                layer_graph_ok = False
+                clear_graphs()
+        return forward_step_eager(tokens)
 
     pbar = comfy.utils.ProgressBar(effective_max_new)
     pbar.update(1)
@@ -399,11 +597,15 @@ def run_unlimited_svg_generation(
                 draft = drafter.propose(max_len=min(3, remaining - 1)) if remaining > 1 else []
                 step_width = 1 + len(draft)
 
-                # Grow KV cache tier if needed (invalidating graphs since backing pointers change).
+                # Grow KV cache tier if needed. Graphs bake in the cache pointers, so drop them (and
+                # their memory pools) first; on OOM let ComfyUI free room once, then stop cleanly.
                 if kv_cache.index + step_width > kv_cache.capacity:
                     new_cap = pick_capacity_tier(kv_cache.index + step_width + 1024, max_total)
-                    if kv_cache.grow(new_cap):
+                    if new_cap > kv_cache.capacity:
                         clear_graphs()
+                        if not _grow_kv_cache(kv_cache, new_cap, device, free_memory):
+                            stopped_reason = "out_of_memory"
+                            break
 
                 step_tokens = [generated[-1]] + draft
                 g = get_graph(step_width)
@@ -423,7 +625,7 @@ def run_unlimited_svg_generation(
                     step_logits = (
                         g.replay_logits(model, step_tokens, kv_cache, dtype)
                         if g is not None
-                        else forward_step_eager(step_tokens)
+                        else forward_step(step_tokens)
                     )
                     if draft:
                         spec_steps += 1

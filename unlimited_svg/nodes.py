@@ -12,7 +12,7 @@ import comfy.model_management as mm
 from comfy_api.latest import io
 
 from .config import DEFAULT_PROMPT
-from .engine import run_unlimited_svg_generation
+from .engine import build_prompt_tokens, run_unlimited_svg_generation
 from .loader import (
     UnlimitedSVGHandle,
     list_unlimited_svg_models,
@@ -73,16 +73,42 @@ def _encode_single_image(
     resolution: int = 2048,
     use_triton: bool = True,
 ) -> dict:
-    device = mm.get_torch_device()
     img_t, pad_box = prepare_image_for_deepencoder(image, target_size=resolution)
-    handle.prepare_vision(device)
-    vision_embeds = handle.model.model.encode_image(
+    device = handle.load_vision(resolution)
+    vision_embeds = handle.vision.encode_image(
         img_t.to(device=device, dtype=handle.compute_dtype),
         use_triton=use_triton,
     )
-    embeds_cpu = vision_embeds.detach().cpu()
-    handle.offload_vision()
-    return {"embeds": embeds_cpu, "pad_box": pad_box, "resolution": resolution}
+    embeds = vision_embeds.to(mm.intermediate_device())
+    return {"embeds": embeds, "pad_box": pad_box, "resolution": resolution}
+
+
+def _decode_embeds(
+    handle: UnlimitedSVGHandle,
+    embeds: torch.Tensor,
+    prompt: str,
+    max_new_tokens: int,
+    **gen_kwargs,
+):
+    """Load the decoder through ComfyUI with room for this run's KV cache, then generate."""
+    num_vis = int(embeds.shape[1])
+    prompt_len = len(build_prompt_tokens(handle.tokenizer, handle.config, num_vis, prompt=prompt)[0])
+    total_tokens = prompt_len + max_new_tokens
+    device = handle.load_decoder(total_tokens)
+    return run_unlimited_svg_generation(
+        model=handle.model,
+        tokenizer=handle.tokenizer,
+        vision_embeds=embeds.to(device=device, dtype=handle.compute_dtype),
+        prompt=prompt,
+        max_new_tokens=max_new_tokens,
+        kv_dtype=handle.resolved_kv_dtype(),
+        use_triton_moe=handle._use_triton_moe(),
+        static_weights=handle.decoder_weights_static(),
+        dynamic_vram=handle.decoder_patcher.is_dynamic(),
+        pin_decoder=handle.decoder_fits_vram(total_tokens),
+        free_memory=handle.free_memory_for,
+        **gen_kwargs,
+    )
 
 
 class UnlimitedSVGLoader(io.ComfyNode):
@@ -120,7 +146,9 @@ class UnlimitedSVGLoader(io.ComfyNode):
                     "device_strategy",
                     options=["auto_vram", "lowvram_cpu_embed", "full_gpu", "keep_vision_loaded"],
                     default="auto_vram",
-                    tooltip="Controls vision offloading after prefill and CPU-resident embed_tokens on low-VRAM GPUs.",
+                    tooltip="VRAM placement is handled by ComfyUI's model management. 'full_gpu' forces a full load "
+                    "(no lowvram streaming); 'keep_vision_loaded' keeps the DeepEncoder resident while decoding; "
+                    "'auto_vram' and 'lowvram_cpu_embed' let ComfyUI decide.",
                 ),
             ],
             outputs=[UnlimitedSVGModelIO.Output(display_name="model")],
@@ -256,27 +284,19 @@ class UnlimitedSVGGenerate(io.ComfyNode):
         else:
             encoded = vision_embeds
 
-        device = mm.get_torch_device()
-        cpu_embed = model.prepare_decoder(device)
-        embeds_dev = encoded["embeds"].to(device=device, dtype=model.compute_dtype)
-
-        raw_text, stats = run_unlimited_svg_generation(
-            model=model.model,
-            tokenizer=model.tokenizer,
-            vision_embeds=embeds_dev,
+        raw_text, stats = _decode_embeds(
+            model,
+            encoded["embeds"],
             prompt=prompt,
             max_new_tokens=max_new_tokens,
             temperature=eff_temp,
             top_p=eff_top_p,
             top_k=top_k,
             seed=seed,
-            kv_dtype=model.kv_dtype,
             speculative_mode=speculative_decoding,
             use_cuda_graph=use_cuda_graph,
-            use_triton_moe=model._use_triton_moe(),
             anti_loop_guard=anti_loop_guard,
             stop_on_svg_close=True,
-            cpu_embed=cpu_embed,
         )
 
         svg_text, was_repaired = extract_and_repair_svg(raw_text, repair=repair_incomplete_svg)
@@ -425,9 +445,9 @@ class UnlimitedSVGRegionTrace(io.ComfyNode):
         h_img, w_img = int(img.shape[0]), int(img.shape[1])
         masks = region_masks.unsqueeze(0) if region_masks.ndim == 2 else region_masks
 
-        regions_out: list[tuple[int, int, int, int, str, str]] = []
-        device = mm.get_torch_device()
-
+        # Encode every crop first, then decode them all, so ComfyUI swaps the vision tower and
+        # the decoder once instead of once per region.
+        crops: list[tuple[int, int, int, int, int, dict]] = []
         for idx in range(int(masks.shape[0])):
             m = masks[idx] > 0.5
             ys, xs = torch.where(m)
@@ -438,21 +458,20 @@ class UnlimitedSVGRegionTrace(io.ComfyNode):
             x0 = max(0, int(xs.min().item()) - crop_padding)
             x1 = min(w_img, int(xs.max().item()) + 1 + crop_padding)
             crop = img[y0:y1, x0:x1, :3].unsqueeze(0)
+            mm.throw_exception_if_processing_interrupted()
+            crops.append((idx, x0, y0, x1, y1, _encode_single_image(model, crop, resolution=2048, use_triton=True)))
 
-            encoded = _encode_single_image(model, crop, resolution=2048, use_triton=True)
-            cpu_embed = model.prepare_decoder(device)
-            raw, _ = run_unlimited_svg_generation(
-                model=model.model,
-                tokenizer=model.tokenizer,
-                vision_embeds=encoded["embeds"].to(device=device, dtype=model.compute_dtype),
+        regions_out: list[tuple[int, int, int, int, str, str]] = []
+        for idx, x0, y0, x1, y1, encoded in crops:
+            raw, _ = _decode_embeds(
+                model,
+                encoded["embeds"],
+                prompt=DEFAULT_PROMPT,
                 max_new_tokens=max_tokens_per_region,
                 temperature=temperature,
                 seed=seed + idx,
-                kv_dtype=model.kv_dtype,
                 speculative_mode=speculative_decoding,
                 use_cuda_graph=True,
-                use_triton_moe=model._use_triton_moe(),
-                cpu_embed=cpu_embed,
             )
             svg_piece, _ = extract_and_repair_svg(raw, repair=True)
             svg_piece = unpad_and_clean_svg(svg_piece, pad_box=encoded["pad_box"], strip_gray_bg=True)

@@ -15,6 +15,7 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 
+import comfy.model_management as mm
 from comfy.ldm.modules.attention import optimized_attention_for_device
 
 try:
@@ -38,6 +39,34 @@ def pick_capacity_tier(required: int, max_capacity: int) -> int:
         if required <= tier:
             return min(tier, max_capacity)
     return max_capacity
+
+
+_INT8_KV_MAX_TOTAL_VRAM = 6 * 1024 ** 3
+
+
+def resolve_kv_dtype(kv_dtype: str, device: torch.device) -> str:
+    """Resolve the `kv_cache_dtype` widget. `auto` picks INT8 on GPUs with <= 6 GB total VRAM.
+
+    Decided from the device's total memory (ComfyUI's view), not instantaneous free memory:
+    other models still loaded are evictable, and ComfyUI frees them for the decode estimate.
+    """
+    if kv_dtype == "auto":
+        if mm.is_device_cuda(device):
+            return "int8" if mm.get_total_memory(device) <= _INT8_KV_MAX_TOTAL_VRAM else "bf16"
+        return "bf16"
+    if kv_dtype == "fp8_e4m3" and not hasattr(torch, "float8_e4m3fn"):
+        return "int8"
+    if kv_dtype in ("bf16", "int8", "fp8_e4m3"):
+        return kv_dtype
+    return "bf16"
+
+
+def kv_bytes_per_token(config, kv_dtype: str, compute_dtype: torch.dtype) -> int:
+    """KV-cache bytes per position across all layers (K+V, plus fp16 scales when quantized)."""
+    per_row = config.num_hidden_layers * 2 * config.num_key_value_heads
+    if kv_dtype in ("int8", "fp8_e4m3"):
+        return per_row * (config.head_dim * 1 + 2)
+    return per_row * config.head_dim * mm.dtype_size(compute_dtype)
 
 
 def _quantize_kv_int8(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -78,7 +107,7 @@ class TieredKVCache:
         self.capacity = capacity
         self.device = device
         self.compute_dtype = compute_dtype
-        self.kv_dtype = self._resolve_kv_dtype(kv_dtype, device)
+        self.kv_dtype = resolve_kv_dtype(kv_dtype, device)
 
         self.index = 0
         self.write_positions = torch.zeros((MAX_SPEC_ROWS,), dtype=torch.long, device=device)
@@ -98,19 +127,6 @@ class TieredKVCache:
         self.k_scales: list[Optional[torch.Tensor]] = []
         self.v_scales: list[Optional[torch.Tensor]] = []
         self._allocate_storage(capacity)
-
-    @staticmethod
-    def _resolve_kv_dtype(kv_dtype: str, device: torch.device) -> str:
-        if kv_dtype == "auto":
-            if device.type == "cuda":
-                free_bytes, total_bytes = torch.cuda.mem_get_info(device)
-                return "int8" if total_bytes <= 6 * (1024 ** 3) or free_bytes < 2.5 * (1024 ** 3) else "bf16"
-            return "bf16"
-        if kv_dtype == "fp8_e4m3" and not hasattr(torch, "float8_e4m3fn"):
-            return "int8"
-        if kv_dtype in ("bf16", "int8", "fp8_e4m3"):
-            return kv_dtype
-        return "bf16"
 
     def _allocate_storage(self, capacity: int) -> None:
         self.keys.clear()
@@ -137,15 +153,33 @@ class TieredKVCache:
                 self.v_scales.append(torch.ones((self.batch_size, self.num_kv_heads, capacity), dtype=torch.float16, device=self.device))
         self.capacity = capacity
 
+    def bytes_for_capacity(self, capacity: int) -> int:
+        """Bytes a cache of `capacity` positions occupies (K+V, plus one fp16 scale per head when quantized)."""
+        if self.kv_dtype == "bf16":
+            per_head = self.head_dim * mm.dtype_size(self.compute_dtype)
+        else:
+            per_head = self.head_dim + 2
+        return 2 * self.num_layers * self.batch_size * self.num_kv_heads * per_head * capacity
+
     def grow(self, new_capacity: int) -> bool:
-        """Grow cache capacity in place, preserving all committed [0:index) tokens."""
+        """Grow cache capacity, preserving all committed [0:index) tokens.
+
+        Raises the allocator's OOM exception without touching the current cache if the new tier
+        cannot be allocated, so the caller can free memory through ComfyUI and retry.
+        """
         if new_capacity <= self.capacity:
             return False
         old_keys, old_vals = self.keys, self.values
         old_ks, old_vs = self.k_scales, self.v_scales
+        old_capacity = self.capacity
         n = self.index
         self.keys, self.values, self.k_scales, self.v_scales = [], [], [], []
-        self._allocate_storage(new_capacity)
+        try:
+            self._allocate_storage(new_capacity)
+        except Exception:
+            self.keys, self.values, self.k_scales, self.v_scales = old_keys, old_vals, old_ks, old_vs
+            self.capacity = old_capacity
+            raise
         if n > 0:
             for i in range(self.num_layers):
                 self.keys[i][:, :, :n].copy_(old_keys[i][:, :, :n])

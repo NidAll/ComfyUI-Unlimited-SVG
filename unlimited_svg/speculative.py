@@ -7,7 +7,6 @@ in long-horizon SVG code (<path d="M, fill="#, stroke-width=", </g>, repeated mo
 
 from __future__ import annotations
 
-from collections import deque
 from typing import Optional
 
 import torch
@@ -187,28 +186,35 @@ class LoopWatchdog:
         self.min_period = min_period
         self.max_period = max_period
         self.min_repeats = min_repeats
-        self._buf: deque[int] = deque(maxlen=max_period * (min_repeats + 1))
+        self._window = max_period * (min_repeats + 1)
+        self._buf: list[int] = []
 
     def reset(self) -> None:
         self._buf.clear()
 
     def update(self, token_ids: list[int]) -> bool:
-        """Append tokens and return True if a stuck periodic loop is detected."""
+        """Append tokens and return True if a stuck periodic loop is detected.
+
+        A loop of period p means the last `min_repeats * p` tokens repeat with period p. Most
+        periods are rejected by comparing the newest token with the one p back, so the full
+        comparison only runs for candidates (this runs on the host between GPU decode steps).
+        """
         if not self.enabled:
             return False
-        self._buf.extend(token_ids)
-        n = len(self._buf)
-        if n < self.min_period * self.min_repeats:
+        buf = self._buf
+        buf.extend(token_ids)
+        if len(buf) > 2 * self._window:
+            del buf[: len(buf) - self._window]
+        n = min(len(buf), self._window)
+        reps = self.min_repeats
+        if n < self.min_period * reps:
             return False
-        seq = list(self._buf)
-        for p in range(self.min_period, min(self.max_period, n // self.min_repeats) + 1):
-            unit = seq[n - p : n]
-            ok = True
-            for r in range(2, self.min_repeats + 1):
-                if seq[n - r * p : n - (r - 1) * p] != unit:
-                    ok = False
-                    break
-            if ok:
+        last = buf[-1]
+        for p in range(self.min_period, min(self.max_period, n // reps) + 1):
+            if buf[-1 - p] != last:
+                continue
+            tail = buf[-reps * p :]
+            if tail[p:] == tail[:-p]:
                 return True
         return False
 

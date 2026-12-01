@@ -7,19 +7,25 @@ Native, high-speed ComfyUI V3 custom node pack for **Baidu Unlimited-SVG** (`bai
 - **Comfy-Kitchen Native Quantization (`W4A8` / `W6A8` / `INT8 ConvRot-256`)**:
   - Four self-contained single-file checkpoint formats (embedded `tokenizer_json` and `config_json`, fused `qkv_proj` and `gate_up_proj`, packed 3D `MoEExperts` banks) plus automatic loading of unconverted `baidu/Unlimited-SVG` BF16 checkpoints.
   - Zero-pads routed MoE `down_proj` (`K=896 -> 1024`) offline for mathematically exact orthogonal ConvRot-256 outlier smoothing and `comfy_kitchen` compatibility.
-  - **Hybrid W4A8 (~2.35 GB)** keeps the entire 2.93B decoder resident in **~1.76 GB VRAM** (zero weight offloading even on 4 GB VRAM GPUs), with MMA-packed `W6A8` `lm_head` and CPU-pinned `embed_tokens`.
-- **Zero-Sync GPU-Indexed Triton MoE Decode + Full CUDA Graphs**:
-  - Eliminates blocking `.cpu()` routing synchronizations and per-expert Python dispatch across all 11 MoE layers (6 active experts/layer), capturing the entire 12-layer decoder + `lm_head` into CUDA graphs (`M=1..8`).
+  - **Hybrid W4A8 (~2.35 GB)** needs about **1.8 GB of VRAM** for the whole 2.93B decoder, so it stays fully resident on 4 GB GPUs; ComfyUI decides where `embed_tokens` lives and decode gathers rows on the host when the table is not resident.
+- **Native ComfyUI Memory Management**:
+  - The DeepEncoder and the decoder are two ComfyUI-managed models (`ModelPatcher` / dynamic VRAM) loaded with `load_models_gpu` and a budget for the KV cache and activations. ComfyUI frees other models before they run and can evict them afterwards, so the next model in a workflow does not OOM. The pack never moves weights by hand.
+  - If growing the KV cache runs out of memory, ComfyUI is asked to free room once; if that fails, decoding stops cleanly with `stopped_reason: "out_of_memory"` and the partial SVG is repaired.
+- **Zero-Sync GPU-Indexed Triton MoE Decode + CUDA Graphs**:
+  - Eliminates blocking `.cpu()` routing synchronizations and per-expert Python dispatch across all 11 MoE layers (6 active experts/layer). Expert banks come from ComfyUI's cast context, so the kernel also runs when weights are paged or offloaded.
+  - The whole 12-layer decoder + `lm_head` is captured as one CUDA graph per decode width (`M=1..4`) whenever its weights stay put: with a fully loaded classic patcher, and under ComfyUI's dynamic VRAM when ComfyUI reports room for the decoder plus its decode budget (the decoder is then pinned through ComfyUI's prefetch API for the run and unpinned afterwards). Each graph step takes its inputs from one pinned host-to-device copy.
+  - When the decoder does not fit under dynamic VRAM (for example `int8_convrot` on 4 GB), single-token steps use ComfyUI's per-layer CUDA graphs instead, re-captured whenever a layer's weights move; verify steps run eagerly and layers that do not fit stream their weights.
+  - W4A8 and W6A8 MoE GEMV tiles are tuned per decode width; the int8 products are exact, so tiling never changes the output. The pinned whole-model graphs, single-copy graph inputs and loop guard apply to every checkpoint, so `quality_w6a8`, `int8_convrot` and `bf16` get the whole-graph path on GPUs with room for them.
 - **Lossless SVG Speculative Decoding**:
   - Draft-model-free rolling suffix lookup + XML tag-stack / SVG attribute trie predicts repeating SVG markup (`<path d="M`, `fill="#`, `stroke-width="`, `</g>`) and verifies `M=2..8` tokens per GPU step with 100% lossless greedy/sampled equivalence.
 - **Fixes the 6 GiB SAM Global Attention OOM**:
-  - Replaces upstream's materialized `(1, 12, 16384, 16384)` relative-position bias tensor at `2048×2048` with fused Triton FlashAttention / Q-tiled SDPA (`< 50 MiB`), and offloads the 401M vision tower immediately after producing the 1,057 visual embeddings.
+  - Replaces upstream's materialized `(1, 12, 16384, 16384)` relative-position bias tensor at `2048×2048` with fused Triton FlashAttention / Q-tiled SDPA (`< 50 MiB`), and lets ComfyUI evict the 401M vision tower when the decoder needs its room.
 - **Tiered INT8 / FP8 / BF16 Split-KV FlashDecoding (`head_dim=128`)**:
   - Grows KV capacity dynamically (`4K -> 8K -> 16K -> 32K`) and supports INT8/FP8 KV quantization to halve 32K KV VRAM and long-context bandwidth.
 
 ## Nodes
 
-- **Load Unlimited-SVG Model** (`UnlimitedSVGLoader`) — Loads single-file native checkpoints from `ComfyUI/models/unlimited_svg/` (or `text_encoders/`) with configurable KV cache dtype, MoE backend, and VRAM strategy.
+- **Load Unlimited-SVG Model** (`UnlimitedSVGLoader`) — Loads single-file native checkpoints from `ComfyUI/models/unlimited_svg/` (or `text_encoders/`) with configurable KV cache dtype and MoE backend. `device_strategy`: `full_gpu` forces a full load, `keep_vision_loaded` keeps the DeepEncoder resident while decoding (faster repeated encodes), and the other values let ComfyUI decide placement.
 - **Encode Image (Unlimited-SVG DeepEncoder)** (`UnlimitedSVGEncodeImage`) — Runs DeepEncoder once and caches visual embeddings + exact `pad_box` for fast temperature/seed sweeps.
 - **Image to SVG (Unlimited-SVG)** (`UnlimitedSVGGenerate`) — Task presets (`technical_cad_chart`, `ui_icon_logo`, `illustration_anime`, `natural_photo_scene`, `custom`), lossless SVG speculative decoding, anti-loop watchdog, XML truncation repair, and automatic gray-letterbox `viewBox` un-padding. Outputs ComfyUI's native `SVG` type (plugs straight into built-in **Save SVG**).
 - **Clean & Optimize SVG** (`UnlimitedSVGPostProcess`) — Repairs XML, strips gray canvas rects, rounds float precision, and filters elements (`all`, `paths_only`, `text_only`).

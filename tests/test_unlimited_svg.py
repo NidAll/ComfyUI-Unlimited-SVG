@@ -32,7 +32,9 @@ from unlimited_svg.kernels_triton import (
     triton_split_kv_available,
     triton_split_kv_flash_decode,
 )
-from unlimited_svg.loader import load_unlimited_svg_model
+from unlimited_svg.loader import estimate_decode_memory, estimate_vision_memory, load_unlimited_svg_model
+from unlimited_svg.kv_cache import kv_bytes_per_token
+import comfy.model_management as mm
 from unlimited_svg.speculative import LoopWatchdog, SVGDrafter, verify_draft_greedy
 from unlimited_svg.svg_utils import (
     PadBox,
@@ -567,8 +569,154 @@ class TestUnlimitedSVGCPU(unittest.TestCase):
             self.assertTrue(schema.node_id.startswith("UnlimitedSVG"))
 
 
+    def test_memory_estimates_cover_kv_cache_and_scale(self):
+        cfg = UnlimitedSVGConfig()
+        # 12 layers x (K+V) x 10 heads x 128: bf16 = 61,440 B/token; int8 + fp16 scale = 31,200 B/token.
+        self.assertEqual(kv_bytes_per_token(cfg, "bf16", torch.bfloat16), 61440)
+        self.assertEqual(kv_bytes_per_token(cfg, "int8", torch.bfloat16), 31200)
+        for kv in ("bf16", "int8"):
+            small = estimate_decode_memory(cfg, 2048, kv, torch.bfloat16)
+            large = estimate_decode_memory(cfg, 30000, kv, torch.bfloat16)
+            self.assertLess(small, large)
+            # The 32K tier must be reserved x1.5 (old + new cache coexist while growing).
+            self.assertGreaterEqual(large, int(1.5 * 32768 * kv_bytes_per_token(cfg, kv, torch.bfloat16)))
+        self.assertLess(estimate_vision_memory(1024), estimate_vision_memory(2048))
+
+    def test_no_manual_residency_in_package(self):
+        # Residency belongs to ComfyUI's model management: no hand-rolled .to(device) moves,
+        # cache flushes or raw driver free-memory probes in the runtime package.
+        import re
+        pattern = re.compile(r"mem_get_info|soft_empty_cache|empty_cache\(|\.to\(cpu\)|offload_(vision|decoder)|prepare_(vision|decoder)")
+        for path in sorted((REPO_ROOT / "unlimited_svg").glob("*.py")):
+            hits = [ln for ln in path.read_text(encoding="utf-8").splitlines() if pattern.search(ln)]
+            self.assertEqual(hits, [], f"{path.name} manages VRAM by hand: {hits}")
+
+    def test_loop_watchdog_matches_block_reference(self):
+        # The watchdog runs on the host between GPU decode steps, so it uses a fast pre-check;
+        # it must flag exactly what the plain "last R blocks of period p are equal" rule flags.
+        import random
+
+        def reference(seq, min_period=8, max_period=128, min_repeats=6):
+            seq = seq[-max_period * (min_repeats + 1) :]
+            n = len(seq)
+            if n < min_period * min_repeats:
+                return False
+            for p in range(min_period, min(max_period, n // min_repeats) + 1):
+                unit = seq[n - p :]
+                if all(seq[n - r * p : n - (r - 1) * p] == unit for r in range(2, min_repeats + 1)):
+                    return True
+            return False
+
+        rng = random.Random(3)
+        detections = 0
+        for _ in range(40):
+            wd, seen, stream = LoopWatchdog(), [], []
+            while len(stream) < 1500:
+                if rng.random() < 0.6:
+                    unit = [rng.randrange(4) for _ in range(rng.randrange(1, 140))]
+                    stream += unit * rng.randrange(1, 10)
+                else:
+                    stream += [rng.randrange(4) for _ in range(rng.randrange(1, 200))]
+            i = 0
+            while i < len(stream):
+                toks = stream[i : i + rng.choice([1, 2, 3, 4])]
+                i += len(toks)
+                seen += toks
+                expected = reference(seen)
+                detections += expected
+                self.assertEqual(wd.update(toks), expected)
+        self.assertGreater(detections, 0)
+
+    def test_dynamic_vram_contract(self):
+        # The Triton MoE kernel reads the canonical bank layout, so banks may only be offered to
+        # ComfyUI's GEMV relayout when that kernel is not in use.
+        self.assertFalse(build_unlimited_svg_ops(None, torch.bfloat16, pack_moe_banks=False).MoEExperts.comfy_gemv_optimized)
+        self.assertTrue(build_unlimited_svg_ops(None, torch.bfloat16, pack_moe_banks=True).MoEExperts.comfy_gemv_optimized)
+        self.assertFalse(
+            build_unlimited_svg_ops(None, torch.bfloat16, compute_mode="full_precision_mm", pack_moe_banks=True).MoEExperts.comfy_gemv_optimized
+        )
+        # Decoder layers are the dynamic-VRAM units (one VBAR block and one CUDA graph per layer).
+        model = UnlimitedSVGForCausalLM(
+            UnlimitedSVGConfig(), device="meta", dtype=torch.bfloat16, operations=build_unlimited_svg_ops(None, torch.bfloat16)
+        )
+        units, last_units = model.get_dynamic_vram__units()
+        self.assertEqual(units, list(model.model.layers))
+        self.assertEqual(last_units, [])
+
+    def test_decoder_fit_gate_counts_missing_weights_budget_and_reserve(self):
+        # The whole-decoder pin is attempted only when ComfyUI reports room for the weights not
+        # yet resident, the decode budget and ComfyUI's own reserve.
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from unlimited_svg.loader import UnlimitedSVGHandle
+
+        config = UnlimitedSVGConfig()
+        mib = 1024 ** 2
+        budget = estimate_decode_memory(config, 4096, "bf16", torch.bfloat16)
+        handle = SimpleNamespace(
+            decoder_patcher=SimpleNamespace(model_size=lambda: 1000 * mib, loaded_size=lambda: 400 * mib, load_device=torch.device("cpu")),
+            config=config,
+            compute_dtype=torch.bfloat16,
+            resolved_kv_dtype=lambda: "bf16",
+        )
+        need = 600 * mib + budget + 100 * mib
+        with mock.patch.object(mm, "extra_reserved_memory", return_value=100 * mib):
+            for free, fits in ((need, True), (need - 1, False)):
+                with mock.patch.object(mm, "get_free_memory", return_value=free):
+                    self.assertEqual(UnlimitedSVGHandle.decoder_fits_vram(handle, 4096), fits)
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for GPU kernel and 4-variant round-trip tests")
 class TestUnlimitedSVGCUDA(unittest.TestCase):
+
+    def test_comfy_tracks_and_evicts_both_roots(self):
+        device = torch.device("cuda")
+        with tempfile.TemporaryDirectory() as tmp:
+            src_dir = Path(tmp) / "raw"
+            _make_tiny_raw_checkpoint(src_dir, dtype=torch.bfloat16)
+            out_file = Path(tmp) / _Q_MOD.VARIANT_FILENAMES["hybrid_w4a8"]
+            _Q_MOD.build_variant(source_dir=src_dir, output_path=out_file, variant="hybrid_w4a8", devices=[device], use_pure=True)
+            handle = load_unlimited_svg_model(str(out_file), compute_dtype=torch.bfloat16)
+            self.assertIsNot(handle.decoder_patcher, handle.vision_patcher)
+            dec_params = {id(p) for p in handle.model.parameters()}
+            self.assertTrue(dec_params.isdisjoint(id(p) for p in handle.vision.parameters()))
+
+            handle.load_vision(64)
+            device = handle.load_decoder(64)  # ComfyUI's indexed device (cuda:0), as the engine uses
+            loaded = mm.loaded_models()
+            self.assertIn(handle.vision_patcher, loaded)
+            self.assertIn(handle.decoder_patcher, loaded)
+            self.assertTrue(handle.decoder_weights_static())
+            self.assertEqual(next(handle.model.model.layers.parameters()).device.type, "cuda")
+
+            # free_memory honours keep_loaded for this decoder but may drop the vision tower.
+            handle.free_memory_for(1 << 50, device)
+            self.assertIn(handle.decoder_patcher, mm.loaded_models())
+            self.assertNotIn(handle.vision_patcher, mm.loaded_models())
+
+            # Another model needing the room evicts the decoder too: nothing stays hidden in VRAM.
+            mm.free_memory(1 << 50, device)
+            self.assertNotIn(handle.decoder_patcher, mm.loaded_models())
+            self.assertEqual(next(handle.model.model.layers.parameters()).device.type, "cpu")
+
+            # A lowvram (partially loaded) decoder must not be CUDA-graphed.
+            handle.load_decoder(64)
+            handle.decoder_patcher.model.model_lowvram = True
+            self.assertFalse(handle.decoder_weights_static())
+            vis = torch.randn((1, 1 + 4 * 5, 256), device=device, dtype=torch.bfloat16)
+            with torch.inference_mode():
+                _raw, stats = run_unlimited_svg_generation(
+                    model=handle.model, tokenizer=handle.tokenizer, vision_embeds=vis,
+                    max_new_tokens=8, temperature=0.0, kv_dtype="bf16", use_cuda_graph=True,
+                    anti_loop_guard=False, stop_on_svg_close=False,
+                    static_weights=handle.decoder_weights_static(),
+                )
+            self.assertFalse(stats.used_cuda_graph)
+            handle.decoder_patcher.model.model_lowvram = False
+            del handle
+            mm.unload_all_models()
+
     def test_sam_triton_rel_pos_attention_matches_dense(self):
         device = torch.device("cuda")
         torch.manual_seed(0)
@@ -672,27 +820,32 @@ class TestUnlimitedSVGCUDA(unittest.TestCase):
                 )
                 self.assertEqual(handle.config.moe_down_in_features, expected_down_k)
 
-                # Verify DeepEncoder forward + immediate offload.
+                # Verify DeepEncoder forward through ComfyUI-managed residency.
                 dummy_img = torch.rand((1, 64, 64, 3), dtype=torch.float32)
                 img_t, _ = prepare_image_for_deepencoder(dummy_img, target_size=64)
-                handle.prepare_vision(device)
-                vis = handle.model.model.encode_image(img_t.to(device=device, dtype=torch.bfloat16), use_triton=True)
+                vis_dev = handle.load_vision(64)
+                self.assertIn(handle.vision_patcher, mm.loaded_models())
+                vis = handle.vision.encode_image(img_t.to(device=vis_dev, dtype=torch.bfloat16), use_triton=True)
                 self.assertEqual(vis.shape[0], 1)
                 self.assertEqual(vis.shape[2], 256)
                 vis_cpu = vis.detach().cpu()
-                handle.offload_vision()
 
-                # Verify Triton grouped MoE matches sorted comfy_kitchen / eager reference!
-                cpu_embed = handle.prepare_decoder(device)
+                # Verify Triton grouped MoE (fed by the cast-context banks) matches the sorted reference.
+                handle.load_decoder(64)
+                self.assertIn(handle.decoder_patcher, mm.loaded_models())
+                self.assertTrue(handle.decoder_weights_static())
                 moe_layer = handle.model.model.layers[1].mlp
                 x_probe = torch.randn(4, 256, device=device, dtype=torch.bfloat16)
                 self.assertTrue(triton_moe_supported(moe_layer.experts.gate_up_proj, moe_layer.experts.down_proj, x_probe))
                 topk_idx, topk_w = moe_layer._route(x_probe)
-                y_tri = triton_moe_decode(
+                y_tri = moe_layer._forward_triton(x_probe, topk_idx, topk_w)
+                self.assertIsNotNone(y_tri)
+                y_direct = triton_moe_decode(
                     x_probe, topk_idx, topk_w,
                     moe_layer.experts.gate_up_proj, moe_layer.experts.down_proj,
                     moe_layer.moe_intermediate_size,
                 )
+                self.assertTrue(torch.equal(y_tri, y_direct))
                 y_ref = moe_layer._forward_sorted_experts(x_probe, topk_idx, topk_w)
                 moe_rel_err = (y_tri - y_ref).float().norm() / y_ref.float().norm().clamp(min=1e-6)
                 self.assertLess(float(moe_rel_err), 0.025, f"{variant} Triton MoE drift too high: {moe_rel_err:.4f}")
@@ -713,7 +866,6 @@ class TestUnlimitedSVGCUDA(unittest.TestCase):
                         use_triton_moe=True,
                         anti_loop_guard=False,
                         stop_on_svg_close=False,
-                        cpu_embed=cpu_embed,
                     )
                     raw_fast, stats_fast = run_unlimited_svg_generation(
                         model=handle.model,
@@ -728,7 +880,6 @@ class TestUnlimitedSVGCUDA(unittest.TestCase):
                         use_triton_moe=True,
                         anti_loop_guard=False,
                         stop_on_svg_close=False,
-                        cpu_embed=cpu_embed,
                     )
                 self.assertTrue(stats_fast.used_cuda_graph, f"{variant} should capture CUDA graph")
                 self.assertEqual(
@@ -736,8 +887,8 @@ class TestUnlimitedSVGCUDA(unittest.TestCase):
                     raw_fast,
                     f"{variant} CUDA-graphed speculative output must exactly match eager greedy output",
                 )
-                handle.offload_decoder()
                 del handle
+                mm.unload_all_models()
 
     def test_cuda_malloc_async_cudagraph_with_triton_and_cpu_embed(self):
         """Regression test: ComfyUI's default --cuda-malloc (cudaMallocAsync) + Triton + CUDAGraph."""
@@ -768,11 +919,9 @@ class TestUnlimitedSVGCUDA(unittest.TestCase):
             "        device_strategy='lowvram_cpu_embed',\n"
             "    )\n"
             "    img_t, _ = prepare_image_for_deepencoder(torch.rand((1, 64, 64, 3)), target_size=64)\n"
-            "    handle.prepare_vision(dev)\n"
-            "    vis = handle.model.model.encode_image(img_t.to(device=dev, dtype=torch.bfloat16), use_triton=True).detach().cpu()\n"
-            "    handle.offload_vision()\n"
-            "    cpu_embed = handle.prepare_decoder(dev)\n"
-            "    assert cpu_embed is True\n"
+            "    handle.load_vision(64)\n"
+            "    vis = handle.vision.encode_image(img_t.to(device=dev, dtype=torch.bfloat16), use_triton=True).detach().cpu()\n"
+            "    handle.load_decoder(64)\n"
             "    vis_dev = vis.to(device=dev, dtype=torch.bfloat16)\n"
             "    with torch.inference_mode():\n"
             "        raw_eager, _ = run_unlimited_svg_generation(\n"
@@ -789,7 +938,6 @@ class TestUnlimitedSVGCUDA(unittest.TestCase):
             "        )\n"
             "    assert stats_fast.used_cuda_graph is True\n"
             "    assert raw_eager == raw_fast, f'Mismatch: {raw_eager!r} != {raw_fast!r}'\n"
-            "    handle.offload_decoder()\n"
         )
         res = subprocess.run(
             [sys.executable, "-c", script],

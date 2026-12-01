@@ -3,6 +3,11 @@
 Uses ComfyUI mixed_precision_ops, comfy_kitchen fused INT8 / W4A8 / W6A8 kernels,
 in-place split-half RoPE, and an optional CUDA-graphable GPU-indexed Triton
 6-expert MoE decode path with zero CPU-GPU routing synchronizations.
+
+The DeepEncoder vision tower and the language decoder are separate root modules so
+ComfyUI's model management can load, offload and evict them independently. Model code
+never moves weights itself: every weight a kernel needs is obtained through ComfyUI's
+cast contexts, so lowvram streaming and dynamic VRAM work unchanged.
 """
 
 from __future__ import annotations
@@ -16,6 +21,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import comfy.model_prefetch
 import comfy.ops
 from comfy.ldm.modules.attention import optimized_attention_for_device
 from comfy.quant_ops import QuantizedTensor
@@ -52,13 +58,19 @@ def build_unlimited_svg_ops(
     quantization: dict[str, Any] | None,
     dtype: torch.dtype,
     compute_mode: str = "fast_quantized",
+    pack_moe_banks: bool = True,
 ):
-    """Build mixed_precision_ops subclass with optimized MoEExperts banks."""
+    """Build mixed_precision_ops subclass with optimized MoEExperts banks.
+
+    `pack_moe_banks` lets ComfyUI relayout resident expert banks for its small-M GEMV kernels
+    (dynamic VRAM only). Leave it off when the pack's Triton MoE kernel is used: that kernel
+    reads the canonical bank layout.
+    """
     full_precision_mm = compute_mode == "full_precision_mm"
     base = comfy.ops.mixed_precision_ops(quantization or {}, dtype, full_precision_mm=full_precision_mm)
 
     class UnlimitedMoEExperts(base.MoEExperts):
-        comfy_gemv_optimized = not full_precision_mm
+        comfy_gemv_optimized = pack_moe_banks and not full_precision_mm
 
         def _load_from_state_dict(self, state_dict, prefix, *args):
             config = state_dict.get(f"{prefix}comfy_quant")
@@ -330,7 +342,7 @@ class UnlimitedSVGAttention(nn.Module):
     ) -> torch.Tensor:
         b, s, d = x.shape
         if norm is not None:
-            qkv = comfy.ops.linear_input_act(self.qkv_proj, x, "rms_norm", norm.weight, norm.eps)
+            qkv = comfy.ops.linear_input_act(self.qkv_proj, x, "rms_norm", norm, norm.eps)
             if qkv is NotImplemented:
                 qkv = self.qkv_proj(norm(x))
         else:
@@ -371,7 +383,7 @@ class UnlimitedSVGDenseMLP(nn.Module):
         residual: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if norm is not None:
-            combined = comfy.ops.linear_input_act(self.gate_up_proj, x, "rms_norm", norm.weight, norm.eps)
+            combined = comfy.ops.linear_input_act(self.gate_up_proj, x, "rms_norm", norm, norm.eps)
             if combined is NotImplemented:
                 combined = self.gate_up_proj(norm(x))
         else:
@@ -431,9 +443,9 @@ class UnlimitedSVGMoE(nn.Module):
         )
 
     def _route(self, x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        # Router always runs in FP32 to match upstream MoEGate exactly.
-        gate_w = comfy.ops.cast_to_input(self.gate.weight, x_2d).float()
-        logits = F.linear(x_2d.float(), gate_w, None)
+        # Router always runs in FP32 to match upstream MoEGate exactly (weights are BF16 source precision).
+        with comfy.ops.CastBiasWeightContext(self.gate, x_2d, offloadable=True) as (gate_w, _):
+            logits = F.linear(x_2d.float(), gate_w.float(), None)
         if self.scoring_func == "softmax":
             scores = logits.softmax(dim=-1, dtype=torch.float32)
         elif self.scoring_func == "sigmoid":
@@ -457,27 +469,44 @@ class UnlimitedSVGMoE(nn.Module):
         m = x_2d.shape[0]
         topk_idx, topk_weight = self._route(x_2d)
 
-        # Fast path 1: CUDA-graphable, zero-sync GPU-indexed Triton grouped MoE decode (M <= 8).
-        if (
-            use_triton_moe
-            and m <= 8
-            and x_2d.is_cuda
-            and triton_moe_supported(self.experts.gate_up_proj, self.experts.down_proj, x_2d)
-        ):
-            y = triton_moe_decode(
-                x_2d,
-                topk_idx,
-                topk_weight,
-                self.experts.gate_up_proj,
-                self.experts.down_proj,
-                self.moe_intermediate_size,
-            ).view(*orig_shape)
-        else:
-            y = self._forward_sorted_experts(x_2d, topk_idx, topk_weight).view(*orig_shape)
+        y = None
+        if use_triton_moe and m <= 8 and x_2d.is_cuda:
+            y = self._forward_triton(x_2d, topk_idx, topk_weight)
+        if y is None:
+            y = self._forward_sorted_experts(x_2d, topk_idx, topk_weight)
+        y = y.view(*orig_shape)
 
         if self.shared_experts is not None:
             y = y + self.shared_experts(x)
         return y
+
+    def _forward_triton(
+        self,
+        x_2d: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weight: torch.Tensor,
+    ) -> Optional[torch.Tensor]:
+        """CUDA-graphable, zero-sync GPU-indexed Triton grouped MoE decode (M <= 8).
+
+        Expert banks come from ComfyUI's cast context, so they are device-resident even when
+        the bank itself is offloaded (lowvram) or paged by dynamic VRAM.
+        """
+        gu_bank, dn_bank = self.experts.gate_up_proj, self.experts.down_proj
+        with gu_bank._cast_bank(x_2d) as (gu_w, gu_b), dn_bank._cast_bank(x_2d) as (dn_w, dn_b):
+            if gu_b is not None or dn_b is not None:
+                return None
+            if not triton_moe_supported(gu_bank, dn_bank, x_2d, gate_up_weight=gu_w, down_weight=dn_w):
+                return None
+            return triton_moe_decode(
+                x_2d,
+                topk_idx,
+                topk_weight,
+                gu_bank,
+                dn_bank,
+                self.moe_intermediate_size,
+                gate_up_weight=gu_w,
+                down_weight=dn_w,
+            )
 
     def _forward_sorted_experts(
         self,
@@ -576,32 +605,23 @@ class UnlimitedSVGModel(nn.Module):
         )
         self.norm = operations.RMSNorm(config.hidden_size, eps=config.rms_norm_eps, device=device, dtype=dtype)
 
-        # DeepEncoder submodules sit directly on `self` to match checkpoint prefixes:
-        # `model.sam_model.*`, `model.vision_model.*`, `model.projector.*`, `model.image_newline`, `model.view_seperator`.
-        enc = DeepEncoder(config, device=device, dtype=dtype, operations=operations)
-        self.sam_model = enc.sam_model
-        self.vision_model = enc.vision_model
-        self.projector = enc.projector
-        self.image_newline = enc.image_newline
-        self.view_seperator = enc.view_seperator
+    def embed_from_host(self, device: torch.device) -> bool:
+        """True when ComfyUI left the embedding table off `device`: gather rows on the host then.
 
-    def encode_image(self, image_ori: torch.Tensor, use_triton: bool = True) -> torch.Tensor:
-        sam_feat = self.sam_model(image_ori, use_triton=use_triton)
-        clip_feat = self.vision_model(sam_feat)
-        fused = torch.cat((clip_feat[:, 1:], sam_feat.flatten(2).transpose(1, 2)), dim=-1)
-        projected = self.projector(fused)
-        b, hw, dim = projected.shape
-        side = int(hw ** 0.5)
-        grid = projected.view(b, side, side, dim)
-        newline = comfy.ops.cast_to_input(self.image_newline, grid).view(1, 1, 1, dim).expand(b, side, 1, dim)
-        grid_nl = torch.cat((grid, newline), dim=2).reshape(b, side * (side + 1), dim)
-        sep = comfy.ops.cast_to_input(self.view_seperator, grid_nl).view(1, 1, dim).expand(b, 1, dim)
-        return torch.cat((grid_nl, sep), dim=1)
+        Mirrors ComfyUI's own decode rule (text_encoders/llama.py): under dynamic VRAM use host
+        rows once the table's VBAR is above the watermark; under the legacy patcher use them
+        when lowvram left the table offloaded. Never streams the whole table per token.
+        """
+        embed = self.embed_tokens
+        if len(getattr(embed, "weight_function", ())) > 0 or getattr(embed, "weight_lowvram_function", None) is not None:
+            return False
+        if hasattr(embed, "_v"):
+            return comfy.ops.vbar_above_watermark(embed)
+        return bool(getattr(embed, "comfy_cast_weights", False)) and embed.weight.device != device
 
-    def embed_ids(self, input_ids: torch.Tensor, out_dtype: torch.dtype, cpu_embed: bool = False) -> torch.Tensor:
-        if cpu_embed and self.embed_tokens.weight.device.type == "cpu":
-            rows = self.embed_tokens.host_rows(input_ids.cpu(), out_dtype=out_dtype)
-            return rows.to(device=input_ids.device, non_blocking=True)
+    def embed_ids(self, input_ids: torch.Tensor, out_dtype: torch.dtype, from_host: bool = False) -> torch.Tensor:
+        if from_host:
+            return self.embed_tokens.host_rows(input_ids, out_dtype=out_dtype)
         return self.embed_tokens(input_ids, out_dtype=out_dtype)
 
     def forward_decoder(
@@ -611,16 +631,46 @@ class UnlimitedSVGModel(nn.Module):
         kv_cache=None,
         tree_mask: Optional[torch.Tensor] = None,
         use_triton_moe: bool = True,
+        prefetch: bool = False,
+        graph_io: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
+        """Run the decoder layers, then the final norm.
+
+        `prefetch` runs the layers through ComfyUI's dynamic-VRAM prefetch queue (the next
+        layer's weights are faulted in while the current one computes). `graph_io` is a pair of
+        static (hidden, rope) buffers: the inputs are copied into them and each layer is captured
+        and replayed as a per-layer CUDA graph by ComfyUI (`comfy.model_prefetch`), which
+        re-captures whenever a layer's weights moved. Callers pass it only for fixed-width decode
+        steps inside an active allocation graph (`malloc_graph_begin`).
+        """
         x = hidden_states
+        enable_graph = graph_io is not None
+        if enable_graph:
+            hidden_buf, rope_buf = graph_io
+            hidden_buf.copy_(x)
+            rope_buf.copy_(freqs_cis)
+            x, freqs_cis = hidden_buf, rope_buf
+        queue = comfy.model_prefetch.make_prefetch_queue(list(self.layers), x.device, {"prefetch_dynamic_vbars": prefetch})
         for layer in self.layers:
-            x = layer(
-                x,
-                freqs_cis=freqs_cis,
-                kv_cache=kv_cache,
-                tree_mask=tree_mask,
-                use_triton_moe=use_triton_moe,
+
+            def core(layer=layer):
+                nonlocal x
+                out = layer(
+                    x,
+                    freqs_cis=freqs_cis,
+                    kv_cache=kv_cache,
+                    tree_mask=tree_mask,
+                    use_triton_moe=use_triton_moe,
+                )
+                if enable_graph:
+                    x.copy_(out)
+                else:
+                    x = out
+
+            comfy.model_prefetch.prefetch_queue_pop(
+                queue, x.device, layer, x.dtype, core=core, enable_graph=enable_graph, malloc_scope="block"
             )
+        comfy.model_prefetch.prefetch_queue_pop(queue, x.device, None, malloc_scope="block")
         return self.norm(x)
 
 
@@ -630,42 +680,34 @@ class UnlimitedSVGForCausalLM(nn.Module):
     def __init__(self, config: UnlimitedSVGConfig, device=None, dtype=None, operations=None):
         super().__init__()
         self.config = config
+        self.dtype = dtype
         self.model = UnlimitedSVGModel(config, device=device, dtype=dtype, operations=operations)
         self.lm_head = operations.Linear(config.hidden_size, config.vocab_size, bias=False, device=device, dtype=dtype)
         self.lm_head.comfy_gemv_optimized = True
 
+    def get_dtype(self) -> torch.dtype:
+        return self.dtype
+
+    def get_dynamic_vram__units(self):
+        """Decoder layers are ComfyUI's dynamic-VRAM units (one VBAR block, one CUDA graph each)."""
+        return list(self.model.layers), []
+
     def project_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.lm_head(hidden_states)
 
-    def optimize_resident_weights_for_gemv(self, pack_moe: bool = False) -> None:
-        """Pack eligible resident CUDA W4A8/W6A8 weights into 16-row MMA slabs in place."""
-        if _ck is None:
-            return
-        from comfy_kitchen.tensor import AsymW4A8Int8Layout
 
-        for name, module in self.named_modules():
-            if not getattr(module, "comfy_gemv_optimized", False):
-                continue
-            if (not pack_moe) and ".experts." in name:
-                continue
-            w = getattr(module, "weight", None)
-            if not isinstance(w, QuantizedTensor) or w._layout_cls != "AsymW4A8Int8Layout":
-                continue
-            if getattr(w._params, "mma_packed", False) or not w._qdata.is_cuda:
-                continue
-            q, s = w._qdata, w._params.scale
-            if s.dtype != torch.float8_e4m3fn or w._params.group_size != 16 or w._params.convrot_groupsize != 256:
-                continue
-            n, k = w._params.orig_shape
-            if n % 16 != 0 or k % 256 != 0:
-                continue
-            # Build a contiguous byte backing buffer so optimize_for_gemv packs in place.
-            buf = torch.empty(q.nbytes + s.nbytes, dtype=torch.uint8, device=q.device)
-            buf[: q.nbytes].copy_(q.view(torch.uint8).reshape(-1))
-            buf[q.nbytes :].copy_(s.view(torch.uint8).reshape(-1))
-            q2 = buf[: q.nbytes].view(torch.int8).view_as(q)
-            s2 = buf[q.nbytes :].view(torch.float8_e4m3fn).view_as(s)
-            qt2 = QuantizedTensor(q2, w._layout_cls, dataclasses.replace(w._params, scale=s2))
-            packed = AsymW4A8Int8Layout.optimize_for_gemv(qt2, buf)
-            if getattr(packed._params, "mma_packed", False):
-                module.weight = nn.Parameter(packed, requires_grad=False)
+class UnlimitedSVGVision(nn.Module):
+    """DeepEncoder vision tower root (`model.sam_model.*`, `model.vision_model.*`, `model.projector.*`,
+    `model.image_newline`, `model.view_seperator`), managed by its own ComfyUI ModelPatcher."""
+
+    def __init__(self, config: UnlimitedSVGConfig, device=None, dtype=None, operations=None):
+        super().__init__()
+        self.config = config
+        self.dtype = dtype
+        self.model = DeepEncoder(config, device=device, dtype=dtype, operations=operations)
+
+    def get_dtype(self) -> torch.dtype:
+        return self.dtype
+
+    def encode_image(self, image_ori: torch.Tensor, use_triton: bool = True) -> torch.Tensor:
+        return self.model(image_ori, use_triton=use_triton)

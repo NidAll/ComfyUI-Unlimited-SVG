@@ -1,4 +1,11 @@
-"""Header-first safetensors loader, raw-checkpoint adapter, tokenizer, and VRAM lifecycle manager."""
+"""Header-first safetensors loader, raw-checkpoint adapter, tokenizer, and ComfyUI model-management glue.
+
+Residency is owned by ComfyUI: the vision tower and the decoder each get a ModelPatcher
+(`CoreModelPatcher`, i.e. ModelPatcherDynamic under --enable-dynamic-vram) and are loaded with
+`comfy.model_management.load_models_gpu` plus an estimate of the transient memory each phase
+needs. Nothing here moves weights by hand or offloads at the end of a node; ComfyUI evicts the
+models when something else needs the room.
+"""
 
 from __future__ import annotations
 
@@ -17,7 +24,8 @@ import comfy.utils
 import folder_paths
 
 from .config import UnlimitedSVGConfig, detect_checkpoint_format
-from .decoder import UnlimitedSVGForCausalLM, build_unlimited_svg_ops
+from .decoder import UnlimitedSVGForCausalLM, UnlimitedSVGVision, build_unlimited_svg_ops
+from .kv_cache import CAPACITY_TIERS, MAX_SPEC_ROWS, kv_bytes_per_token, pick_capacity_tier, resolve_kv_dtype
 
 
 MODEL_FOLDER_KEY = "unlimited_svg"
@@ -169,15 +177,57 @@ def _load_tokenizer_json(state_dict: dict[str, torch.Tensor], checkpoint_path: s
     )
 
 
+VISION_PREFIXES = (
+    "model.sam_model.",
+    "model.vision_model.",
+    "model.projector.",
+    "model.image_newline",
+    "model.view_seperator",
+)
+
+# Transient-memory margins (bytes). Calibrated from peaks measured on the hybrid W4A8 checkpoint;
+# the decode margin also covers prefill MoE/attention temporaries, logits and CUDA-graph pools.
+_DECODE_FIXED_MARGIN = 384 * 1024 ** 2
+_VISION_BYTES_PER_PATCH = 768 * 2 * 40  # SAM activations per 16x16 patch (bf16, ~40 live hidden-size copies)
+_VISION_FIXED_MARGIN = 128 * 1024 ** 2
+DEVICE_STRATEGIES = ("auto_vram", "lowvram_cpu_embed", "full_gpu", "keep_vision_loaded")
+
+
+def estimate_vision_memory(resolution: int, dtype: torch.dtype = torch.bfloat16) -> int:
+    """Transient VRAM for one DeepEncoder pass at `resolution` (weights excluded)."""
+    patches = (resolution // 16) ** 2
+    return int(patches * _VISION_BYTES_PER_PATCH * mm.dtype_size(dtype) / 2) + _VISION_FIXED_MARGIN
+
+
+def estimate_decode_memory(
+    config: UnlimitedSVGConfig,
+    total_tokens: int,
+    kv_dtype: str,
+    compute_dtype: torch.dtype,
+) -> int:
+    """Transient VRAM for prefill + decode of `total_tokens` positions (weights excluded).
+
+    Reserves the KV tier the run can reach x1.5, because growing a tier briefly holds the old
+    and the new cache, plus the FP32 RoPE table and a fixed margin.
+    """
+    total = min(int(total_tokens) + MAX_SPEC_ROWS, config.max_position_embeddings)
+    top_tier = pick_capacity_tier(total, max(total, CAPACITY_TIERS[0]))
+    kv = kv_bytes_per_token(config, kv_dtype, compute_dtype) * top_tier
+    rope = total * config.head_dim * 2 * 4
+    return int(kv * 1.5) + rope + _DECODE_FIXED_MARGIN
+
+
 class UnlimitedSVGHandle:
-    """Execution handle managing two-phase VRAM residency (vision offload -> decoder resident)."""
+    """Model handle: two ComfyUI-managed roots (vision tower, decoder), tokenizer and run options."""
 
     def __init__(
         self,
         model: UnlimitedSVGForCausalLM,
+        vision: UnlimitedSVGVision,
         tokenizer: UnlimitedSVGTokenizer,
         config: UnlimitedSVGConfig,
-        patcher: comfy.model_patcher.CoreModelPatcher,
+        decoder_patcher: comfy.model_patcher.ModelPatcher,
+        vision_patcher: comfy.model_patcher.ModelPatcher,
         compute_dtype: torch.dtype,
         kv_dtype: str = "auto",
         moe_kernel: str = "auto_fused_triton",
@@ -185,92 +235,81 @@ class UnlimitedSVGHandle:
         checkpoint_name: str = "",
     ):
         self.model = model
+        self.vision = vision
         self.tokenizer = tokenizer
         self.config = config
-        self.patcher = patcher
+        self.decoder_patcher = decoder_patcher
+        self.vision_patcher = vision_patcher
         self.compute_dtype = compute_dtype
         self.kv_dtype = kv_dtype
         self.moe_kernel = moe_kernel
-        self.device_strategy = device_strategy
+        self.device_strategy = device_strategy if device_strategy in DEVICE_STRATEGIES else "auto_vram"
         self.checkpoint_name = checkpoint_name
-        self._gemv_packed_device: Optional[torch.device] = None
+
+    @property
+    def load_device(self) -> torch.device:
+        return self.decoder_patcher.load_device
 
     def _use_triton_moe(self) -> bool:
         return self.moe_kernel == "auto_fused_triton"
 
-    def _should_keep_embed_on_cpu(self, device: torch.device) -> bool:
-        if device.type != "cuda":
-            return False
-        if self.device_strategy == "lowvram_cpu_embed":
-            return True
-        if self.device_strategy == "full_gpu":
-            return False
-        # auto_vram: keep 166-331 MB embed_tokens in CPU RAM on <= 6 GB GPUs to maximize KV cache room.
-        _, total_bytes = torch.cuda.mem_get_info(device)
-        return total_bytes <= 6 * (1024 ** 3)
+    def _force_full_load(self) -> bool:
+        return self.device_strategy == "full_gpu"
 
-    def _vision_modules(self):
-        m = self.model.model
-        return (m.sam_model, m.vision_model, m.projector)
+    def resolved_kv_dtype(self) -> str:
+        return resolve_kv_dtype(self.kv_dtype, self.load_device)
 
-    def _decoder_modules(self):
-        m = self.model.model
-        return (m.layers, m.norm, self.model.lm_head)
+    def load_vision(self, resolution: int) -> torch.device:
+        """Have ComfyUI make the DeepEncoder resident (freeing other models as needed)."""
+        mm.load_models_gpu(
+            [self.vision_patcher],
+            memory_required=estimate_vision_memory(resolution, self.compute_dtype),
+            force_full_load=self._force_full_load(),
+        )
+        return self.vision_patcher.load_device
 
-    def prepare_vision(self, device: torch.device) -> None:
-        """Move only DeepEncoder (SAM + CLIP + projector) to `device` and free unrelated VRAM."""
-        if device.type == "cuda":
-            # Offload decoder first if VRAM is tight so vision peak fits comfortably.
-            free_bytes, total_bytes = torch.cuda.mem_get_info(device)
-            if total_bytes <= 8 * (1024 ** 3) or free_bytes < 1.2 * (1024 ** 3):
-                self.offload_decoder()
-                mm.soft_empty_cache()
+    def load_decoder(self, total_tokens: int) -> torch.device:
+        """Have ComfyUI make the decoder resident with room for the KV cache of `total_tokens`."""
+        models = [self.decoder_patcher]
+        keep_vision = self.device_strategy == "keep_vision_loaded"
+        if keep_vision:
+            models.append(self.vision_patcher)
+        memory_required = estimate_decode_memory(self.config, total_tokens, self.resolved_kv_dtype(), self.compute_dtype)
+        if self.decoder_patcher.is_dynamic() and not keep_vision:
+            # Under dynamic VRAM ComfyUI never unloads one dynamic model to make room for another
+            # (pages move on demand), so the idle vision tower would keep VRAM the decoder's
+            # layers need. Free room for the whole decoder plus its budget the native way; this
+            # only unloads models (vision first) when that room is actually missing.
+            mm.free_memory(
+                self.decoder_patcher.model_size() + memory_required,
+                self.decoder_patcher.load_device,
+                keep_loaded=[mm.LoadedModel(self.decoder_patcher)],
+            )
+        mm.load_models_gpu(models, memory_required=memory_required, force_full_load=self._force_full_load())
+        return self.decoder_patcher.load_device
 
-        for mod in self._vision_modules():
-            mod.to(device)
-        self.model.model.image_newline.data = self.model.model.image_newline.data.to(device)
-        self.model.model.view_seperator.data = self.model.model.view_seperator.data.to(device)
+    def decoder_fits_vram(self, total_tokens: int) -> bool:
+        """True when ComfyUI reports room for the not-yet-resident part of the decoder plus the
+        decode budget and its own reserve. Under dynamic VRAM the engine then pins the whole
+        decoder for the run (whole-model CUDA graphs); otherwise it streams layer by layer,
+        without a pin attempt that would fault in more than fits and churn the pages."""
+        p = self.decoder_patcher
+        missing = max(0, p.model_size() - p.loaded_size())
+        budget = estimate_decode_memory(self.config, total_tokens, self.resolved_kv_dtype(), self.compute_dtype)
+        return missing + budget + mm.extra_reserved_memory() <= mm.get_free_memory(p.load_device)
 
-    def offload_vision(self) -> None:
-        """Immediately return the 401M DeepEncoder tower to CPU to free VRAM for decoding."""
-        if self.device_strategy == "keep_vision_loaded":
-            return
-        cpu = torch.device("cpu")
-        for mod in self._vision_modules():
-            mod.to(cpu)
-        self.model.model.image_newline.data = self.model.model.image_newline.data.to(cpu)
-        self.model.model.view_seperator.data = self.model.model.view_seperator.data.to(cpu)
-        mm.soft_empty_cache()
+    def decoder_weights_static(self) -> bool:
+        """True when every decoder weight is resident and cannot move during this node's run.
 
-    def prepare_decoder(self, device: torch.device) -> bool:
-        """Ensure the decoder is resident on `device` and pack eligible weights for GEMV.
-
-        Returns `cpu_embed` (True if `embed_tokens` stays pinned on CPU).
+        Required by the pack's whole-model CUDA graphs, which bake in weight addresses. Holds for
+        a fully loaded legacy patcher; dynamic VRAM may page weights, and lowvram streams them.
         """
-        self.offload_vision()
-        cpu_embed = self._should_keep_embed_on_cpu(device)
-        if cpu_embed:
-            self.model.model.embed_tokens.to(torch.device("cpu"))
-        else:
-            self.model.model.embed_tokens.to(device)
+        p = self.decoder_patcher
+        return (not p.is_dynamic()) and not getattr(p.model, "model_lowvram", True) and p.loaded_size() > 0
 
-        for mod in self._decoder_modules():
-            mod.to(device)
-
-        if device.type == "cuda" and self._gemv_packed_device != device:
-            # Always MMA-pack lm_head (2.1-3.2x speedup); keep MoE banks canonical when Triton MoE is enabled.
-            self.model.optimize_resident_weights_for_gemv(pack_moe=not self._use_triton_moe())
-            self._gemv_packed_device = device
-
-        return cpu_embed
-
-    def offload_decoder(self) -> None:
-        cpu = torch.device("cpu")
-        self.model.model.embed_tokens.to(cpu)
-        for mod in self._decoder_modules():
-            mod.to(cpu)
-        self._gemv_packed_device = None
-        mm.soft_empty_cache()
+    def free_memory_for(self, memory_required: int, device: torch.device) -> None:
+        """Ask ComfyUI to free `memory_required` on `device` without evicting this decoder."""
+        mm.free_memory(memory_required, device, keep_loaded=[mm.LoadedModel(self.decoder_patcher)])
 
 
 def load_unlimited_svg_model(
@@ -384,29 +423,40 @@ def load_unlimited_svg_model(
 
     quant_meta = comfy.utils.detect_layer_quantization(state_dict, "")
     compute_mode = "full_precision_mm" if moe_kernel == "eager_dequant" else "fast_quantized"
-    ops = build_unlimited_svg_ops(quant_meta, compute_dtype, compute_mode=compute_mode)
+    ops = build_unlimited_svg_ops(
+        quant_meta, compute_dtype, compute_mode=compute_mode, pack_moe_banks=moe_kernel != "auto_fused_triton"
+    )
 
-    model = UnlimitedSVGForCausalLM(config, device=torch.device("cpu"), dtype=compute_dtype, operations=ops)
-    missing, unexpected = model.load_state_dict(state_dict, strict=False, assign=True)
-    # Ignore benign non-parameter metadata keys if any remain.
-    real_missing = [k for k in missing if not k.endswith(".comfy_quant")]
+    # Two roots from one checkpoint: keys keep their original names in each root.
+    offload_device = mm.unet_offload_device()
+    vision_sd = {k: v for k, v in state_dict.items() if k.startswith(VISION_PREFIXES)}
+    decoder_sd = {k: v for k, v in state_dict.items() if not k.startswith(VISION_PREFIXES)}
+    del state_dict
+
+    model = UnlimitedSVGForCausalLM(config, device=offload_device, dtype=compute_dtype, operations=ops)
+    vision = UnlimitedSVGVision(config, device=offload_device, dtype=compute_dtype, operations=ops)
+    real_missing = []
+    for root, sd in ((model, decoder_sd), (vision, vision_sd)):
+        missing, _unexpected = root.load_state_dict(sd, strict=False, assign=True)
+        # Ignore benign non-parameter metadata keys if any remain.
+        real_missing += [k for k in missing if not k.endswith(".comfy_quant")]
+        root.eval()
     if real_missing:
         raise RuntimeError(
             f"Unlimited-SVG checkpoint is missing {len(real_missing)} required weights "
             f"(first 5: {real_missing[:5]})"
         )
-    model.eval()
+    del decoder_sd, vision_sd
 
-    patcher = comfy.model_patcher.CoreModelPatcher(
-        model,
-        load_device=load_device,
-        offload_device=torch.device("cpu"),
-    )
+    decoder_patcher = comfy.model_patcher.CoreModelPatcher(model, load_device=load_device, offload_device=offload_device)
+    vision_patcher = comfy.model_patcher.CoreModelPatcher(vision, load_device=load_device, offload_device=offload_device)
     return UnlimitedSVGHandle(
         model=model,
+        vision=vision,
         tokenizer=tokenizer,
         config=config,
-        patcher=patcher,
+        decoder_patcher=decoder_patcher,
+        vision_patcher=vision_patcher,
         compute_dtype=compute_dtype,
         kv_dtype=kv_dtype,
         moe_kernel=moe_kernel,

@@ -249,17 +249,25 @@ def sam_decomposed_rel_pos_attention(
 # 2. Zero-Sync GPU-Indexed Grouped MoE Decode (W4A8 / W6A8 / INT8 / BF16)
 # ==============================================================================
 
-def _bank_mode(bank) -> Optional[str]:
-    """Classify an UnlimitedMoEExperts bank for Triton GPU-indexed decode."""
-    w = getattr(bank, "weight", None)
-    if w is None:
-        return None
-    if getattr(bank, "comfy_force_forward", False) or getattr(bank, "comfy_force_cast_weights", False):
-        return None
-    if len(getattr(bank, "weight_function", ())) > 0 or len(getattr(bank, "bias_function", ())) > 0:
-        return None
-    if getattr(bank, "bias", None) is not None:
-        return None
+def _bank_mode(bank, weight=None) -> Optional[str]:
+    """Classify an UnlimitedMoEExperts bank for Triton GPU-indexed decode.
+
+    `weight` is the bank weight yielded by ComfyUI's cast context (`bank._cast_bank`), which is
+    already device-resident and has any weight functions applied. Without it the module's own
+    `weight` is inspected and must be resident with no pending weight functions.
+    """
+    if weight is not None:
+        w = weight
+    else:
+        w = getattr(bank, "weight", None)
+        if w is None:
+            return None
+        if getattr(bank, "comfy_force_forward", False) or getattr(bank, "comfy_force_cast_weights", False):
+            return None
+        if len(getattr(bank, "weight_function", ())) > 0 or len(getattr(bank, "bias_function", ())) > 0:
+            return None
+        if getattr(bank, "bias", None) is not None:
+            return None
 
     if isinstance(w, QuantizedTensor):
         if not w._qdata.is_cuda or getattr(w._params, "transposed", False) or getattr(w._params, "tiled", False):
@@ -290,11 +298,11 @@ def _bank_mode(bank) -> Optional[str]:
     return None
 
 
-def triton_moe_supported(gate_up_bank, down_bank, x: torch.Tensor) -> bool:
+def triton_moe_supported(gate_up_bank, down_bank, x: torch.Tensor, gate_up_weight=None, down_weight=None) -> bool:
     if not _TRITON_AVAILABLE or not x.is_cuda:
         return False
-    m_gu = _bank_mode(gate_up_bank)
-    m_dn = _bank_mode(down_bank)
+    m_gu = _bank_mode(gate_up_bank, gate_up_weight)
+    m_dn = _bank_mode(down_bank, down_weight)
     if m_gu is None or m_dn is None:
         return False
     if gate_up_bank.in_features % 64 != 0 or down_bank.in_features % 64 != 0:
@@ -910,9 +918,10 @@ def _launch_moe_bank_gemv(
     top_k: int,
     per_token_x: bool,
     group_info: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]] = None,
+    weight=None,
 ) -> torch.Tensor:
-    mode = _bank_mode(bank)
-    w = bank.weight
+    mode = _bank_mode(bank, weight)
+    w = weight if weight is not None else bank.weight
     n = bank.out_features
     k = bank.in_features
     num_rows = flat_idx.shape[0]
@@ -930,6 +939,21 @@ def _launch_moe_bank_gemv(
         block_k = _pick_moe_block_k(k, 256)
         grid = (num_rows, triton.cdiv(n, block_n))
         nw = 1
+
+    if mode in ("w4a8", "w6a8"):
+        # Tiles tuned on the W4A8 expert banks (gate_up 1792x1280, down 1280x1024; 64 experts).
+        # W6A8 shares the kernel structure (16-wide e4m3 group scales, rint/clamp dequant to
+        # int8, even/odd split), so it takes the same tiles. Accumulation is exact (int8 x int8
+        # products summed in fp32), so tiling never changes the result; these only trade
+        # per-CTA dequant work against occupancy. INT8 (no dequant, bandwidth-bound) and
+        # float banks (tiling would change fp32 summation order) keep the defaults above.
+        if not use_grouped:
+            block_n, block_k, nw = (16, _pick_moe_block_k(k, 128), 1) if not per_token_x else (32, _pick_moe_block_k(k, 64), 1)
+        elif max_m == 2:
+            block_n, block_k, nw = (16, _pick_moe_block_k(k, 128), 1) if not per_token_x else (32, _pick_moe_block_k(k, 256), 4)
+        else:
+            block_n, block_k, nw = 32, _pick_moe_block_k(k, 64), 1
+        grid = (num_rows, triton.cdiv(n, block_n))
 
     if mode in ("w4a8", "w6a8"):
         params = w._params
@@ -1027,8 +1051,14 @@ def triton_moe_decode(
     gate_up_bank,
     down_bank,
     moe_intermediate_size: int,
+    gate_up_weight=None,
+    down_weight=None,
 ) -> torch.Tensor:
-    """Zero-sync, CUDA-graphable grouped MoE decode for M <= 8 tokens."""
+    """Zero-sync, CUDA-graphable grouped MoE decode for M <= 8 tokens.
+
+    Pass the cast-context bank weights (`gate_up_weight`, `down_weight`) from model code; the
+    module weights are only read directly when they are omitted (standalone kernel tests).
+    """
     num_tokens, hidden = x_2d.shape
     top_k = topk_idx.shape[1]
     flat_idx = topk_idx.reshape(-1).contiguous()
@@ -1049,7 +1079,7 @@ def triton_moe_decode(
         group_info = (g_exp, g_cnt, g_slots, num_tokens)
 
     # 1) gate_up_proj for all active experts in ONE launch.
-    gu = _launch_moe_bank_gemv(x_2d, flat_idx, gate_up_bank, top_k=top_k, per_token_x=False, group_info=group_info)
+    gu = _launch_moe_bank_gemv(x_2d, flat_idx, gate_up_bank, top_k=top_k, per_token_x=False, group_info=group_info, weight=gate_up_weight)
 
     # 2) Fused SiLU(gate) * up + zero-pad (896 -> 1024) in ONE launch.
     out_cols = down_bank.in_features
@@ -1070,7 +1100,7 @@ def triton_moe_decode(
             act = F.pad(act, (0, pad))
 
     # 3) down_proj for all active experts in ONE launch (reusing group_info!).
-    down_out = _launch_moe_bank_gemv(act, flat_idx, down_bank, top_k=top_k, per_token_x=True, group_info=group_info)
+    down_out = _launch_moe_bank_gemv(act, flat_idx, down_bank, top_k=top_k, per_token_x=True, group_info=group_info, weight=down_weight)
 
     # 4) Weighted top-k reduction in FP32.
     weighted = down_out.view(num_tokens, top_k, hidden).float() * topk_weight.unsqueeze(-1)
