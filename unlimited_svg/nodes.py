@@ -227,7 +227,7 @@ class UnlimitedSVGGenerate(io.ComfyNode):
                     default="technical_cad_chart (T=0.0)",
                     tooltip="Task-tuned decoding preset. Pick 'custom' to use manual temperature/top_p values.",
                 ),
-                io.Int.Input("max_new_tokens", default=16384, min=64, max=30000, step=256),
+                io.Int.Input("max_new_tokens", default=16384, min=64, max=30000, step=1),
                 io.Float.Input("temperature", default=0.0, min=0.0, max=2.0, step=0.05),
                 io.Float.Input("top_p", default=1.0, min=0.05, max=1.0, step=0.05),
                 io.Int.Input("top_k", default=0, min=0, max=200, step=1),
