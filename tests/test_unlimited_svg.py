@@ -739,6 +739,72 @@ class TestUnlimitedSVGCUDA(unittest.TestCase):
                 handle.offload_decoder()
                 del handle
 
+    def test_cuda_malloc_async_cudagraph_with_triton_and_cpu_embed(self):
+        """Regression test: ComfyUI's default --cuda-malloc (cudaMallocAsync) + Triton + CUDAGraph."""
+        import os
+        import subprocess
+
+        env = os.environ.copy()
+        env["PYTORCH_CUDA_ALLOC_CONF"] = "backend:cudaMallocAsync"
+        extra_pp = os.pathsep.join([str(REPO_ROOT), str(REPO_ROOT / "tests")])
+        env["PYTHONPATH"] = f"{extra_pp}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else extra_pp
+        script = (
+            "import tempfile, torch\n"
+            "from pathlib import Path\n"
+            "from test_unlimited_svg import _Q_MOD, _make_tiny_raw_checkpoint\n"
+            "from unlimited_svg.engine import run_unlimited_svg_generation\n"
+            "from unlimited_svg.loader import load_unlimited_svg_model\n"
+            "from unlimited_svg.svg_utils import prepare_image_for_deepencoder\n"
+            "assert torch.cuda.get_allocator_backend() == 'cudaMallocAsync'\n"
+            "dev = torch.device('cuda')\n"
+            "with tempfile.TemporaryDirectory() as td:\n"
+            "    src, out = Path(td) / 'src', Path(td) / 'out'\n"
+            "    _make_tiny_raw_checkpoint(src)\n"
+            "    out_file = out / _Q_MOD.VARIANT_FILENAMES['hybrid_w4a8']\n"
+            "    _Q_MOD.build_variant(source_dir=src, output_path=out_file, variant='hybrid_w4a8', devices=[dev], use_pure=True)\n"
+            "    handle = load_unlimited_svg_model(\n"
+            "        str(out_file), compute_dtype=torch.bfloat16,\n"
+            "        kv_dtype='int8', moe_kernel='auto_fused_triton',\n"
+            "        device_strategy='lowvram_cpu_embed',\n"
+            "    )\n"
+            "    img_t, _ = prepare_image_for_deepencoder(torch.rand((1, 64, 64, 3)), target_size=64)\n"
+            "    handle.prepare_vision(dev)\n"
+            "    vis = handle.model.model.encode_image(img_t.to(device=dev, dtype=torch.bfloat16), use_triton=True).detach().cpu()\n"
+            "    handle.offload_vision()\n"
+            "    cpu_embed = handle.prepare_decoder(dev)\n"
+            "    assert cpu_embed is True\n"
+            "    vis_dev = vis.to(device=dev, dtype=torch.bfloat16)\n"
+            "    with torch.inference_mode():\n"
+            "        raw_eager, _ = run_unlimited_svg_generation(\n"
+            "            model=handle.model, tokenizer=handle.tokenizer, vision_embeds=vis_dev,\n"
+            "            max_new_tokens=16, temperature=0.0, kv_dtype='int8',\n"
+            "            speculative_mode='off', use_cuda_graph=False, use_triton_moe=True,\n"
+            "            anti_loop_guard=False, stop_on_svg_close=False, cpu_embed=True,\n"
+            "        )\n"
+            "        raw_fast, stats_fast = run_unlimited_svg_generation(\n"
+            "            model=handle.model, tokenizer=handle.tokenizer, vision_embeds=vis_dev,\n"
+            "            max_new_tokens=16, temperature=0.0, kv_dtype='int8',\n"
+            "            speculative_mode='auto_svg_ngram_trie', use_cuda_graph=True, use_triton_moe=True,\n"
+            "            anti_loop_guard=False, stop_on_svg_close=False, cpu_embed=True,\n"
+            "        )\n"
+            "    assert stats_fast.used_cuda_graph is True\n"
+            "    assert raw_eager == raw_fast, f'Mismatch: {raw_eager!r} != {raw_fast!r}'\n"
+            "    handle.offload_decoder()\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            res.returncode,
+            0,
+            f"cudaMallocAsync CUDAGraph subprocess failed (rc={res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

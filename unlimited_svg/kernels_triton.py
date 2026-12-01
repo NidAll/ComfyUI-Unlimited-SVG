@@ -54,6 +54,52 @@ def _e4m3_fp32_lut(device: torch.device) -> torch.Tensor:
     return lut
 
 
+def _launch_triton(jit_fn, grid, *args, **kwargs):
+    """Launch a Triton JIT kernel safely under both native and cudaMallocAsync CUDA graph capture.
+
+    Under PyTorch's ``cudaMallocAsync`` allocator (ComfyUI's default ``--cuda-malloc``),
+    tensors allocated inside ``torch.cuda.graph()`` hold virtual graph-memory addresses
+    that fail Triton's C launcher ``cuPointerGetAttribute`` validation. Passing the raw
+    ``uint64`` data pointers of already-verified CUDA tensors to the compiled kernel takes
+    Triton's ``PyLong`` fast path and records cleanly into the CUDA graph.
+    """
+    if (
+        torch.cuda.is_current_stream_capturing()
+        and hasattr(torch.cuda, "get_allocator_backend")
+        and torch.cuda.get_allocator_backend() == "cudaMallocAsync"
+    ):
+        dev = torch.cuda.current_device()
+        kernel = jit_fn.run(*args, grid=grid, warmup=True, **kwargs)
+        cache_entry = getattr(jit_fn, "device_caches", {}).get(dev)
+        if kernel is not None and cache_entry is not None and len(cache_entry) >= 5:
+            binder = cache_entry[4]
+            bound_args, _, _ = binder(*args, **kwargs)
+            g = grid(bound_args) if callable(grid) else grid
+            g0 = g[0]
+            g1 = g[1] if len(g) > 1 else 1
+            g2 = g[2] if len(g) > 2 else 1
+            if hasattr(kernel, "result"):
+                kernel = kernel.result()
+            vals = []
+            for idx, v in enumerate(bound_args.values()):
+                if isinstance(v, torch.Tensor):
+                    if not v.is_cuda:
+                        raise ValueError(f"Pointer argument (at {idx}) must be a CUDA tensor")
+                    vals.append(int(v.data_ptr()))
+                else:
+                    vals.append(v)
+            stream = torch.cuda.current_stream(dev).cuda_stream
+            lm = kernel.launch_metadata(g, stream, *bound_args.values())
+            kernel.run(
+                g0, g1, g2, stream, kernel.function, kernel.packed_metadata, lm,
+                triton.knobs.runtime.launch_enter_hook,
+                triton.knobs.runtime.launch_exit_hook,
+                *vals,
+            )
+            return kernel
+    return jit_fn[grid](*args, **kwargs)
+
+
 # ==============================================================================
 # 1. SAM Decomposed 2D Relative-Position FlashAttention
 # ==============================================================================
@@ -160,7 +206,8 @@ def sam_decomposed_rel_pos_attention(
     block_m = 64
     block_n = 64
     grid = (triton.cdiv(seqlen, block_m), bh)
-    _sam_rel_pos_flash_kernel[grid](
+    _launch_triton(
+        _sam_rel_pos_flash_kernel, grid,
         qf, kf, vf, rh, rw, out,
         qf.stride(0), qf.stride(1), qf.stride(2),
         kf.stride(0), kf.stride(1), kf.stride(2),
@@ -468,7 +515,8 @@ def _launch_moe_bank_gemv(
         if mode == "w4a8":
             cb = params.codebook if params.codebook is not None else default_w4a8_codebook(16, device=x_in.device)
             cb = cb.to(device=x_in.device, dtype=torch.float32).contiguous()
-            _moe_w4a8_gemv_kernel[grid](
+            _launch_triton(
+                _moe_w4a8_gemv_kernel, grid,
                 xq, xs, qdata, s_rel_u8, s_ch, cb, e4m3_lut, flat_idx, out,
                 xq.stride(0), qdata.stride(0), s_rel_u8.stride(0), out.stride(0),
                 top_k, n, k,
@@ -478,7 +526,8 @@ def _launch_moe_bank_gemv(
                 num_warps=4,
             )
         else:
-            _moe_w6a8_gemv_kernel[grid](
+            _launch_triton(
+                _moe_w6a8_gemv_kernel, grid,
                 xq, xs, qdata, s_rel_u8, s_ch, e4m3_lut, flat_idx, out,
                 xq.stride(0), qdata.stride(0), s_rel_u8.stride(0), out.stride(0),
                 top_k, n, k,
@@ -496,7 +545,8 @@ def _launch_moe_bank_gemv(
         )
         qdata = w._qdata.contiguous()
         sw = params.scale.reshape(-1).contiguous()
-        _moe_int8_gemv_kernel[grid](
+        _launch_triton(
+            _moe_int8_gemv_kernel, grid,
             xq, xs, qdata, sw, flat_idx, out,
             xq.stride(0), qdata.stride(0), out.stride(0),
             top_k, n, k,
@@ -508,7 +558,8 @@ def _launch_moe_bank_gemv(
     else:
         w2d = w.reshape(bank.num_experts * n, k).contiguous()
         xc = x_in.contiguous()
-        _moe_fp_gemv_kernel[grid](
+        _launch_triton(
+            _moe_fp_gemv_kernel, grid,
             xc, w2d, flat_idx, out,
             xc.stride(0), w2d.stride(0), out.stride(0),
             top_k, n, k,
@@ -725,7 +776,8 @@ def triton_split_kv_flash_decode(
     has_mask = tree_mask is not None
     tm = tree_mask if has_mask else kv_lengths
 
-    _split_kv_decode_stage1_kernel[(b * h, q_len, num_splits)](
+    _launch_triton(
+        _split_kv_decode_stage1_kernel, (b * h, q_len, num_splits),
         qc, kc, vc, ks, vs, e4m3_lut, kv_lengths, tm,
         pout, plse,
         qc.stride(0), qc.stride(1), qc.stride(2), qc.stride(3),
@@ -744,7 +796,8 @@ def triton_split_kv_flash_decode(
         HEAD_DIM=head_dim,
         num_warps=4,
     )
-    _split_kv_decode_stage2_kernel[(b * h, q_len)](
+    _launch_triton(
+        _split_kv_decode_stage2_kernel, (b * h, q_len),
         pout, plse, out,
         pout.stride(0), pout.stride(1), pout.stride(2), pout.stride(3), pout.stride(4),
         plse.stride(0), plse.stride(1), plse.stride(2), plse.stride(3),

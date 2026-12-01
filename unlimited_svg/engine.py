@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import time
 from typing import Any, Callable, Optional
 
@@ -21,6 +22,8 @@ from .speculative import (
     verify_draft_greedy,
     verify_draft_sampled,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass
@@ -268,23 +271,43 @@ def run_unlimited_svg_generation(
                     break
 
     graphs: dict[int, _GraphBucket] = {}
+    used_cuda_graph_any = False
+
+    def clear_graphs() -> None:
+        if graphs:
+            if is_cuda:
+                torch.cuda.synchronize(device)
+            graphs.clear()
 
     def get_graph(width: int) -> Optional[_GraphBucket]:
+        nonlocal graph_ok, used_cuda_graph_any
         if not graph_ok:
             return None
         g = graphs.get(width)
         if g is None:
-            g = _GraphBucket(
-                model=model,
-                kv_cache=kv_cache,
-                rope_table=rope_table,
-                width=width,
-                device=device,
-                dtype=dtype,
-                use_triton_moe=use_triton_moe,
-                cpu_embed=cpu_embed,
-            )
+            try:
+                g = _GraphBucket(
+                    model=model,
+                    kv_cache=kv_cache,
+                    rope_table=rope_table,
+                    width=width,
+                    device=device,
+                    dtype=dtype,
+                    use_triton_moe=use_triton_moe,
+                    cpu_embed=cpu_embed,
+                )
+            except Exception as exc:
+                _LOGGER.warning(
+                    "Unlimited-SVG CUDA graph capture failed for width=%d (%s: %s); falling back to eager decode.",
+                    width,
+                    type(exc).__name__,
+                    exc,
+                )
+                graph_ok = False
+                clear_graphs()
+                return None
             graphs[width] = g
+            used_cuda_graph_any = True
         return g
 
     def forward_step(tokens: list[int]) -> torch.Tensor:
@@ -317,78 +340,81 @@ def run_unlimited_svg_generation(
     recent_text = tokenizer.decode([first_tok], skip_special_tokens=False)
 
     t_dec0 = time.perf_counter()
-    if first_tok == eos_id:
-        stopped_reason = "eos"
-    else:
-        while len(generated) < effective_max_new:
-            mm.throw_exception_if_processing_interrupted()
+    try:
+        if first_tok == eos_id:
+            stopped_reason = "eos"
+        else:
+            while len(generated) < effective_max_new:
+                mm.throw_exception_if_processing_interrupted()
 
-            remaining = effective_max_new - len(generated)
-            draft = drafter.propose(max_len=min(MAX_SPEC_ROWS - 1, remaining - 1)) if remaining > 1 else []
-            step_width = 1 + len(draft)
+                remaining = effective_max_new - len(generated)
+                draft = drafter.propose(max_len=min(MAX_SPEC_ROWS - 1, remaining - 1)) if remaining > 1 else []
+                step_width = 1 + len(draft)
 
-            # Grow KV cache tier if needed (invalidating graphs since backing pointers change).
-            if kv_cache.index + step_width > kv_cache.capacity:
-                new_cap = pick_capacity_tier(kv_cache.index + step_width + 1024, max_total)
-                if kv_cache.grow(new_cap):
-                    graphs.clear()
+                # Grow KV cache tier if needed (invalidating graphs since backing pointers change).
+                if kv_cache.index + step_width > kv_cache.capacity:
+                    new_cap = pick_capacity_tier(kv_cache.index + step_width + 1024, max_total)
+                    if kv_cache.grow(new_cap):
+                        clear_graphs()
 
-            step_tokens = [generated[-1]] + draft
-            step_logits = forward_step(step_tokens)
+                step_tokens = [generated[-1]] + draft
+                step_logits = forward_step(step_tokens)
 
-            if draft:
-                spec_steps += 1
-                spec_proposed += len(draft)
-                if temperature <= 0.0:
-                    new_toks, matched = verify_draft_greedy(step_logits, draft)
+                if draft:
+                    spec_steps += 1
+                    spec_proposed += len(draft)
+                    if temperature <= 0.0:
+                        new_toks, matched = verify_draft_greedy(step_logits, draft)
+                    else:
+                        new_toks, matched = verify_draft_sampled(
+                            step_logits,
+                            draft,
+                            temperature=temperature,
+                            top_p=top_p,
+                            top_k=top_k,
+                            generator=generator,
+                        )
+                    spec_accepted += matched
+                    # Commit the root token + matched draft tokens; rollback rejected tail.
+                    kv_cache.advance(1 + matched)
                 else:
-                    new_toks, matched = verify_draft_sampled(
-                        step_logits,
-                        draft,
-                        temperature=temperature,
-                        top_p=top_p,
-                        top_k=top_k,
-                        generator=generator,
-                    )
-                spec_accepted += matched
-                # Commit the root token + matched draft tokens; rollback rejected tail.
-                kv_cache.advance(1 + matched)
-            else:
-                tok = _sample_single(step_logits[0, 0], temperature, top_p, top_k, generator)
-                new_toks = [tok]
-                kv_cache.advance(1)
+                    tok = _sample_single(step_logits[0, 0], temperature, top_p, top_k, generator)
+                    new_toks = [tok]
+                    kv_cache.advance(1)
 
-            # Truncate at EOS or budget limit.
-            hit_eos = False
-            accepted_emit: list[int] = []
-            for t in new_toks:
-                if len(generated) + len(accepted_emit) >= effective_max_new:
-                    break
-                accepted_emit.append(t)
-                if t == eos_id:
-                    hit_eos = True
+                # Truncate at EOS or budget limit.
+                hit_eos = False
+                accepted_emit: list[int] = []
+                for t in new_toks:
+                    if len(generated) + len(accepted_emit) >= effective_max_new:
+                        break
+                    accepted_emit.append(t)
+                    if t == eos_id:
+                        hit_eos = True
+                        break
+
+                generated.extend(accepted_emit)
+                drafter.observe(accepted_emit)
+                pbar.update(len(accepted_emit))
+                if progress_callback is not None:
+                    progress_callback(len(generated), effective_max_new)
+
+                if hit_eos:
+                    stopped_reason = "eos"
                     break
 
-            generated.extend(accepted_emit)
-            drafter.observe(accepted_emit)
-            pbar.update(len(accepted_emit))
-            if progress_callback is not None:
-                progress_callback(len(generated), effective_max_new)
+                if stop_on_svg_close:
+                    piece = tokenizer.decode(accepted_emit, skip_special_tokens=False)
+                    recent_text = (recent_text + piece)[-32:]
+                    if "</svg>" in recent_text:
+                        stopped_reason = "svg_close"
+                        break
 
-            if hit_eos:
-                stopped_reason = "eos"
-                break
-
-            if stop_on_svg_close:
-                piece = tokenizer.decode(accepted_emit, skip_special_tokens=False)
-                recent_text = (recent_text + piece)[-32:]
-                if "</svg>" in recent_text:
-                    stopped_reason = "svg_close"
+                if watchdog.update(accepted_emit):
+                    stopped_reason = "anti_loop"
                     break
-
-            if watchdog.update(accepted_emit):
-                stopped_reason = "anti_loop"
-                break
+    finally:
+        clear_graphs()
 
     if is_cuda:
         torch.cuda.synchronize(device)
@@ -413,6 +439,6 @@ def run_unlimited_svg_generation(
         speculative_accepted=spec_accepted,
         stopped_reason=stopped_reason,
         kv_dtype=kv_cache.kv_dtype,
-        used_cuda_graph=bool(graphs),
+        used_cuda_graph=used_cuda_graph_any,
     )
     return raw_text, stats
