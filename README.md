@@ -1,6 +1,6 @@
 # ComfyUI-Unlimited-SVG
 
-A native ComfyUI V3 node pack for Baidu's Unlimited-SVG (`baidu/Unlimited-SVG`, MIT license). It turns raster images into structured, editable SVG code: CAD drawings, technical diagrams, charts, UI mockups, icons, illustrations and photos. The decoder runs from quantized single-file checkpoints, and the Hybrid W4A8 one fits entirely on a 4 GB GPU.
+A native ComfyUI V3 node pack for Baidu's Unlimited-SVG (`baidu/Unlimited-SVG`, MIT license). It turns raster images into structured, editable SVG code: CAD drawings, technical diagrams, charts, UI mockups, icons, illustrations and photos. The decoder runs from quantized single-file checkpoints.
 
 ## Features
 
@@ -21,7 +21,7 @@ A native ComfyUI V3 node pack for Baidu's Unlimited-SVG (`baidu/Unlimited-SVG`, 
 
 Four self-contained single-file formats: `hybrid_w4a8`, `quality_w6a8`, `int8_convrot` and `bf16`. Each embeds its tokenizer and config, stores fused `qkv_proj` and `gate_up_proj`, and packs the MoE experts into 3D banks. The loader also reads unconverted `baidu/Unlimited-SVG` BF16 checkpoints and converts them on load.
 
-The routed MoE `down_proj` is zero-padded offline from `K=896` to `1024`, which keeps ConvRot-256 outlier smoothing mathematically exact and compatible with `comfy_kitchen`. Hybrid W4A8 (about 2.35 GB on disk) needs about 1.8 GB of VRAM for the whole 2.93B decoder, so it stays resident on a 4 GB card. ComfyUI decides where `embed_tokens` lives; when the table is not resident, decode gathers its rows on the host.
+The routed MoE `down_proj` is zero-padded offline from `K=896` to `1024`, which keeps ConvRot-256 outlier smoothing mathematically exact and compatible with `comfy_kitchen`. Hybrid W4A8 (about 2.35 GB on disk) needs about 1.8 GB of VRAM for the whole 2.93B decoder. ComfyUI decides where `embed_tokens` lives; when the table is not resident, decode gathers its rows on the host.
 
 ### ComfyUI memory management
 
@@ -33,7 +33,7 @@ If growing the KV cache runs out of memory, ComfyUI is asked to free room once. 
 
 A GPU-indexed Triton kernel runs the 6 active experts in each of the 11 MoE layers with no `.cpu()` routing syncs and no per-expert Python dispatch. It takes expert banks from ComfyUI's cast context, so it keeps working when weights are paged or offloaded. W4A8 and W6A8 GEMV tiles are tuned per decode width, and because the int8 products are exact, tiling never changes the output.
 
-Whenever the decoder's weights stay put, the whole 12-layer decoder plus `lm_head` is captured as one CUDA graph per decode width (1, 2 and 4 tokens). That covers a fully loaded classic patcher, and dynamic VRAM when ComfyUI reports room for the decoder plus the starting KV tier; the decoder is then pinned through ComfyUI's prefetch API for the run. Each graph step takes its inputs from a single pinned host-to-device copy. When the decoder does not fit (for example `int8_convrot` on 4 GB), single-token steps use ComfyUI's per-layer CUDA graphs instead, re-captured whenever a layer's weights move; verify steps run eagerly, and layers that do not fit stream their weights. The whole-model path is not tied to W4A8: `quality_w6a8`, `int8_convrot` and `bf16` get it too on GPUs with room for them.
+Whenever the decoder's weights stay put, the whole 12-layer decoder plus `lm_head` is captured as one CUDA graph per decode width (1, 2 and 4 tokens). That covers a fully loaded classic patcher, and dynamic VRAM when ComfyUI reports room for the decoder plus the starting KV tier; the decoder is then pinned through ComfyUI's prefetch API for the run. Each graph step takes its inputs from a single pinned host-to-device copy. When the decoder does not fit, single-token steps use ComfyUI's per-layer CUDA graphs instead, re-captured whenever a layer's weights move; verify steps run eagerly, and layers that do not fit stream their weights. The whole-model path is not tied to W4A8: `quality_w6a8`, `int8_convrot` and `bf16` get it too on GPUs with room for them.
 
 ### Speculative decoding
 
@@ -72,7 +72,7 @@ Open [`notebooks/kaggle_quantize_unlimited_svg.ipynb`](notebooks/kaggle_quantize
 
 | File | Size | GPU |
 |---|---|---|
-| `unlimited-svg-hybrid-w4a8.safetensors` | ~2.35 GB | SM 8.0+, fits 4 GB VRAM |
+| `unlimited-svg-hybrid-w4a8.safetensors` | ~2.35 GB | SM 8.0+ |
 | `unlimited-svg-quality-w6a8.safetensors` | ~3.05 GB | SM 8.0+, 6-bit MoE and `lm_head` |
 | `unlimited-svg-int8-convrot.safetensors` | ~3.45 GB | SM 7.5+ (Turing and newer) |
 | `unlimited-svg-bf16.safetensors` | ~6.67 GB | lossless native ComfyUI BF16 |
