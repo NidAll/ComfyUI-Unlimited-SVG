@@ -8,10 +8,8 @@ dependencies = [
     "tokenizers>=0.20.0",
     "Pillow>=10.0.0",
     "numpy>=1.24.0",
+    "resvg-py>=0.5.0",
 ]
-
-[project.optional-dependencies]
-render = ["resvg-py>=0.2.0"]
 
 [project.urls]
 Repository = "https://github.com/NidAll/ComfyUI-Unlimited-SVG"

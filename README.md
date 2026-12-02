@@ -88,7 +88,7 @@ python scripts/quantize_unlimited_svg.py \
 
 ## Requirements
 
-`requirements.txt` covers `safetensors`, `tokenizers`, `Pillow` and `numpy`. Install `resvg-py` as well for rendering, scoring and Best-of-N; `cairosvg` works as a fallback.
+`requirements.txt` installs `safetensors`, `tokenizers`, `Pillow`, `numpy` and `resvg-py` (0.5 or newer), which renders SVGs and scores Best-of-N candidates; `cairosvg` works as a fallback. PyTorch, Triton and `comfy_kitchen` come with ComfyUI.
 
 ## License
 
