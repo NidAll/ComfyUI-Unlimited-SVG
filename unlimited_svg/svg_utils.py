@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from io import BytesIO
 import math
 import re
-from typing import Optional
+from typing import Any, Optional
 from xml.etree import ElementTree as ET
 
 import numpy as np
@@ -19,6 +19,13 @@ _SVG_BLOCK_RE = re.compile(r"<svg\b.*?</svg>", re.DOTALL | re.IGNORECASE)
 _SVG_START_RE = re.compile(r"<svg\b[^>]*>", re.DOTALL | re.IGNORECASE)
 _TAG_TOKEN_RE = re.compile(r"<(/?)([a-zA-Z][\w:-]*)([^>]*?)(/?)>")
 _FLOAT_RE = re.compile(r"(?<![a-zA-Z0-9_#-])(-?\d+\.\d{3,})")
+_ATTR_RE = re.compile(r"""([^\s=/<>"']+)\s*=\s*("[^"]*"|'[^']*')""")
+_ID_RE = re.compile(r"""(?<![\w:-])id\s*=\s*["']([^"']+)["']""")
+_REF_RE = re.compile(r"""(?:url\(\s*["']?#|\bhref\s*=\s*["']#)([^)"'\s]+)""")
+_BARE_AMP_RE = re.compile(r"&(?!(?:#[0-9]+|#x[0-9a-fA-F]+|[A-Za-z][\w.-]*);)")
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_EMPTY_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2048 2048"></svg>'
+_MAX_TAG_DROPS = 64
 _GRAY_HEX_SET = {"#7f7f7f", "#808080", "#7e7e7e", "rgb(127,127,127)", "rgb(127, 127, 127)", "rgb(128,128,128)"}
 
 
@@ -90,7 +97,7 @@ def prepare_image_for_deepencoder(
 
 
 def extract_and_repair_svg(raw_text: str, repair: bool = True) -> tuple[str, bool]:
-    """Extract `<svg>...</svg>` from raw model output, optionally repairing truncated XML.
+    """Extract `<svg>...</svg>` from raw model output, optionally repairing broken or truncated XML.
 
     Returns `(svg_text, was_repaired)`.
     """
@@ -99,11 +106,14 @@ def extract_and_repair_svg(raw_text: str, repair: bool = True) -> tuple[str, boo
         svg = m.group(0)
         try:
             ET.fromstring(svg)
-            return svg, False
         except ET.ParseError:
             if not repair:
                 raise
             return _repair_svg_xml(svg), True
+        if not repair:
+            return svg, False
+        fixed = _fix_missing_refs(svg)
+        return fixed, fixed != svg
 
     if not repair:
         raise ValueError("Model output did not contain a complete `<svg>...</svg>` block.")
@@ -111,28 +121,66 @@ def extract_and_repair_svg(raw_text: str, repair: bool = True) -> tuple[str, boo
     start_m = _SVG_START_RE.search(raw_text)
     if start_m is None:
         # Return a minimal valid empty SVG rather than crashing downstream nodes.
-        return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2048 2048"></svg>', True
+        return _EMPTY_SVG, True
 
     partial = raw_text[start_m.start() :]
     return _repair_svg_xml(partial), True
 
 
-def _repair_svg_xml(fragment: str) -> str:
-    """Close unclosed XML tags and drop any half-written trailing tag/attribute."""
-    # Trim anything after the last complete `>` so partial tags like `<path d="M12.3` vanish cleanly.
-    last_gt = fragment.rfind(">")
-    if last_gt == -1:
-        return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2048 2048"></svg>'
-    cleaned = fragment[: last_gt + 1]
+def _dedup_tag_attrs(text: str) -> str:
+    """Keep the first of any attribute written twice on one tag (a hard XML error)."""
 
-    # Walk tags to track unclosed elements and sanitize mismatched closings.
+    def _fix(m: re.Match) -> str:
+        if m.group(1):
+            return m.group(0)
+        attrs = m.group(3)
+        seen: set[str] = set()
+        drop: list[tuple[int, int]] = []
+        for a in _ATTR_RE.finditer(attrs):
+            if a.group(1) in seen:
+                drop.append(a.span())
+            else:
+                seen.add(a.group(1))
+        if not drop:
+            return m.group(0)
+        for a_start, a_end in reversed(drop):
+            attrs = attrs[:a_start].rstrip() + attrs[a_end:]
+        return f"<{m.group(2)}{attrs}{m.group(4)}>"
+
+    return _TAG_TOKEN_RE.sub(_fix, text)
+
+
+def _fix_missing_refs(svg: str) -> str:
+    """Point `url(#x)` / `href="#x"` at an existing id when exactly one id shares the prefix.
+
+    Without a target resvg drops the fill entirely; e.g. `#skinGrad` -> `#skinGradient`. Ambiguous or
+    unrelated references are left alone so a shape never silently gets an unrelated paint.
+    """
+    ids = set(_ID_RE.findall(svg))
+    if not ids:
+        return svg
+
+    def _fix(m: re.Match) -> str:
+        ref = m.group(1)
+        if ref in ids or len(ref) < 3:
+            return m.group(0)
+        matches = [i for i in ids if i.startswith(ref) or ref.startswith(i)]
+        if len(matches) != 1:
+            return m.group(0)
+        return m.group(0)[: m.start(1) - m.start()] + matches[0]
+
+    return _REF_RE.sub(_fix, svg)
+
+
+def _balance_tags(text: str) -> str:
+    """Drop stray closing tags and close every element still open, in order."""
     stack: list[str] = []
     out_parts: list[str] = []
     cursor = 0
-    for m in _TAG_TOKEN_RE.finditer(cleaned):
-        out_parts.append(cleaned[cursor : m.start()])
+    for m in _TAG_TOKEN_RE.finditer(text):
+        out_parts.append(text[cursor : m.start()])
         cursor = m.end()
-        is_close, tag, attrs, self_close = m.group(1), m.group(2), m.group(3), m.group(4)
+        is_close, tag, self_close = m.group(1), m.group(2), m.group(4)
         if is_close:
             if tag in stack:
                 while stack and stack[-1] != tag:
@@ -143,29 +191,63 @@ def _repair_svg_xml(fragment: str) -> str:
             out_parts.append(m.group(0))
             if not self_close:
                 stack.append(tag)
-    out_parts.append(cleaned[cursor:])
-
+    out_parts.append(text[cursor:])
     while stack:
         out_parts.append(f"</{stack.pop()}>")
+    return "".join(out_parts)
 
-    repaired = "".join(out_parts)
+
+def _error_offset(text: str, err: ET.ParseError) -> int:
+    line, col = getattr(err, "position", (0, 0))
+    if line <= 0:
+        return -1
+    pos = 0
+    for _ in range(line - 1):
+        pos = text.find("\n", pos) + 1
+        if pos == 0:
+            return -1
+    return pos + col
+
+
+def _repair_svg_xml(fragment: str) -> str:
+    """Fix local XML errors (duplicate attributes, bare `&`, control characters), drop any
+    half-written trailing tag, close unclosed tags, and point dangling `#id` references at the
+    matching id. A tag the parser still rejects is removed on its own, keeping everything after it."""
+    # Trim anything after the last complete `>` so partial tags like `<path d="M12.3` vanish cleanly.
+    last_gt = fragment.rfind(">")
+    if last_gt == -1:
+        return _EMPTY_SVG
+    cleaned = _CTRL_CHAR_RE.sub("", fragment[: last_gt + 1])
+    cleaned = _BARE_AMP_RE.sub("&amp;", cleaned)
+    cleaned = _dedup_tag_attrs(cleaned)
+
+    repaired = _balance_tags(cleaned)
     if 'xmlns=' not in repaired[:256]:
         repaired = repaired.replace("<svg", '<svg xmlns="http://www.w3.org/2000/svg"', 1)
 
-    try:
-        ET.fromstring(repaired)
-        return repaired
-    except ET.ParseError:
-        # Final fallback: drop trailing element chunks until XML parses cleanly.
-        idx = repaired.rfind("<", 0, max(0, len(repaired) - 6))
-        while idx > 0:
-            candidate = _close_open_tags(repaired[:idx])
-            try:
-                ET.fromstring(candidate)
-                return candidate
-            except ET.ParseError:
-                idx = repaired.rfind("<", 0, idx)
-        return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2048 2048"></svg>'
+    # Remove just the tag each parse error points at; bounded so a hopeless input cannot spin.
+    for _ in range(_MAX_TAG_DROPS):
+        try:
+            ET.fromstring(repaired)
+            return _fix_missing_refs(repaired)
+        except ET.ParseError as err:
+            offset = _error_offset(repaired, err)
+            idx = repaired.rfind("<", 0, offset + 1) if offset >= 0 else -1
+            close = repaired.find(">", idx) if idx > 0 else -1
+            if close == -1:
+                break
+            repaired = _balance_tags(repaired[:idx] + repaired[close + 1 :])
+
+    # Last resort: drop trailing element chunks until XML parses cleanly.
+    idx = repaired.rfind("<", 0, max(0, len(repaired) - 6))
+    while idx > 0:
+        candidate = _close_open_tags(repaired[:idx])
+        try:
+            ET.fromstring(candidate)
+            return _fix_missing_refs(candidate)
+        except ET.ParseError:
+            idx = repaired.rfind("<", 0, idx)
+    return _EMPTY_SVG
 
 
 def _close_open_tags(prefix: str) -> str:
@@ -296,6 +378,13 @@ def count_svg_elements(svg_text: str) -> dict[str, int]:
         elif tag == "g":
             groups += 1
     return {"valid_xml": 1, "total_elements": total, "paths": paths, "texts": texts, "groups": groups}
+
+
+def svg_rasterizer_available() -> bool:
+    """True when `resvg_py` or `cairosvg` is importable (needed by `rasterize_svg`)."""
+    import importlib.util
+
+    return any(importlib.util.find_spec(name) is not None for name in ("resvg_py", "cairosvg"))
 
 
 def rasterize_svg(
@@ -442,3 +531,121 @@ def composite_region_svgs(
             group.append(child)
 
     return ET.tostring(master, encoding="unicode")
+
+
+_REPEAT_RE = re.compile(r"(<[a-zA-Z][^<>]{38,}/>)(?:\s*\1)+")
+_LEAF_TAG_RE = re.compile(r"<[a-zA-Z][^<>]{30,}/>")
+
+
+def collapse_repeated_elements(svg_text: str) -> tuple[str, int]:
+    """Collapse runs of byte-identical self-closing elements (40+ chars) to one copy.
+
+    A decode loop typically ends in the same `<path .../>` written many times; identical copies
+    draw over each other, so only stacked translucency changes. Returns `(svg, copies_removed)`.
+    """
+    removed = 0
+
+    def _keep_one(m: re.Match) -> str:
+        nonlocal removed
+        removed += m.group(0).count(m.group(1)) - 1
+        return m.group(1)
+
+    return _REPEAT_RE.sub(_keep_one, svg_text), removed
+
+
+def audit_svg_structure(svg_text: str) -> dict[str, Any]:
+    """Cheap structural health: XML validity, dangling `#id` references, and the most repeats of
+    one identical leaf element (a loop symptom)."""
+    try:
+        ET.fromstring(svg_text)
+        xml_ok = True
+    except ET.ParseError:
+        xml_ok = False
+    ids = set(_ID_RE.findall(svg_text))
+    missing = sorted({m.group(1) for m in _REF_RE.finditer(svg_text)} - ids)
+    counts: dict[str, int] = {}
+    for m in _LEAF_TAG_RE.finditer(svg_text):
+        counts[m.group(0)] = counts.get(m.group(0), 0) + 1
+    return {
+        "xml_ok": xml_ok,
+        "missing_refs": missing[:16],
+        "n_missing_refs": len(missing),
+        "max_element_repeat": max(counts.values(), default=0),
+    }
+
+
+def _srgb_to_lab(rgb: torch.Tensor) -> torch.Tensor:
+    """sRGB [..., 3] in 0..1 -> CIE Lab (D65)."""
+    lin = torch.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+    m = torch.tensor(
+        [[0.4124564, 0.3575761, 0.1804375], [0.2126729, 0.7151522, 0.0721750], [0.0193339, 0.1191920, 0.9503041]],
+        dtype=rgb.dtype,
+    )
+    xyz = lin @ m.T / torch.tensor([0.95047, 1.0, 1.08883], dtype=rgb.dtype)
+    f = torch.where(xyz > 0.008856, xyz.clamp(min=1e-12) ** (1.0 / 3.0), 7.787 * xyz + 16.0 / 116.0)
+    return torch.stack((116.0 * f[..., 1] - 16.0, 500.0 * (f[..., 0] - f[..., 1]), 200.0 * (f[..., 1] - f[..., 2])), dim=-1)
+
+
+def _sobel_magnitude(gray: torch.Tensor) -> torch.Tensor:
+    kx = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]]).view(1, 1, 3, 3)
+    g = gray.view(1, 1, *gray.shape)
+    gx = F.conv2d(g, kx, padding=1)
+    gy = F.conv2d(g, kx.transpose(2, 3), padding=1)
+    return (gx * gx + gy * gy).sqrt()[0, 0]
+
+
+def score_svg_against_image(svg_text: str, reference: torch.Tensor, eval_long_edge: int = 384) -> dict[str, Any]:
+    """Score how well `svg_text` reproduces `reference` (ComfyUI IMAGE); higher `score` is better.
+
+    Weights follow FL UnlimitedSVG's LPIPS-free scorer (MIT): SSIM, Sobel edge similarity, mean Lab
+    colour error, and the mean of the worst sixth of an 8x8 patch grid (penalises unfinished regions),
+    minus penalties for invalid XML, dangling references and loop-like element repeats.
+    """
+    ref_pil = tensor_to_pil_rgb_flat(reference)
+    w, h = ref_pil.size
+    scale = eval_long_edge / max(w, h)
+    ew, eh = max(32, round(w * scale)), max(32, round(h * scale))
+    ref = torch.from_numpy(np.asarray(ref_pil.resize((ew, eh), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0)
+    structure = audit_svg_structure(svg_text)
+    if not svg_rasterizer_available():
+        raise RuntimeError("Scoring SVGs needs `resvg-py` (recommended) or `cairosvg`.")
+    try:
+        rendered, _ = rasterize_svg(svg_text, width=ew, height=eh, background="white")
+        ren = rendered[0].float()
+        render_ok = tuple(ren.shape[:2]) == (eh, ew)
+    except Exception:  # an SVG the renderer rejects scores as a failed candidate
+        render_ok = False
+    if not render_ok:
+        return {"score": -100.0, "render_ok": False, **structure}
+
+    _, metrics = compare_raster_images(ren.unsqueeze(0), ref.unsqueeze(0))
+    de = (_srgb_to_lab(ren) - _srgb_to_lab(ref)).pow(2).sum(dim=-1).sqrt()
+    delta_e = float(de.mean())
+    grid = 8
+    ph, pw = max(1, eh // grid), max(1, ew // grid)
+    patches = F.avg_pool2d(de[: ph * grid, : pw * grid].view(1, 1, ph * grid, pw * grid), (ph, pw)).flatten()
+    worst = float(patches.sort(descending=True).values[: max(1, patches.numel() // 6)].mean())
+    luma = torch.tensor([0.299, 0.587, 0.114])
+    et, er = _sobel_magnitude(ref @ luma), _sobel_magnitude(ren @ luma)
+    edge_sim = float((et * er).sum() / (et.norm() * er.norm() + 1e-8))
+
+    score = (
+        40.0 * max(0.0, metrics["ssim"])
+        + 25.0 * edge_sim
+        + 20.0 * max(0.0, 1.0 - delta_e / 50.0)
+        + 15.0 * max(0.0, 1.0 - worst / 80.0)
+    )
+    if not structure["xml_ok"]:
+        score -= 40.0
+    score -= 3.0 * min(structure["n_missing_refs"], 5)
+    if structure["max_element_repeat"] >= 5:
+        score -= 8.0
+    return {
+        "score": round(score, 3),
+        "render_ok": True,
+        "ssim": metrics["ssim"],
+        "edge_similarity": round(edge_sim, 4),
+        "delta_e": round(delta_e, 3),
+        "worst_patch_delta_e": round(worst, 3),
+        **structure,
+    }

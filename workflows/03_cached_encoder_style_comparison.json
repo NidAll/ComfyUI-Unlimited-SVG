@@ -233,7 +233,8 @@
         true,
         true,
         true,
-        "<image> SVG:"
+        "<image> SVG:",
+        1
       ]
     },
     {
@@ -407,7 +408,8 @@
         true,
         true,
         true,
-        "<image> SVG:"
+        "<image> SVG:",
+        1
       ]
     },
     {

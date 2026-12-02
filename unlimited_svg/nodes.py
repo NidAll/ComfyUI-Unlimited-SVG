@@ -12,7 +12,7 @@ import comfy.model_management as mm
 from comfy_api.latest import io
 
 from .config import DEFAULT_PROMPT
-from .engine import INITIAL_KV_NEW_TOKENS, build_prompt_tokens, run_unlimited_svg_generation
+from .engine import INITIAL_KV_NEW_TOKENS, build_prompt_tokens, run_unlimited_svg_candidates
 from .live_preview import LiveSVGStream
 from .loader import (
     UnlimitedSVGHandle,
@@ -23,12 +23,16 @@ from .loader import (
 )
 from .svg_utils import (
     PadBox,
+    audit_svg_structure,
+    collapse_repeated_elements,
     compare_raster_images,
     composite_region_svgs,
     count_svg_elements,
     extract_and_repair_svg,
     prepare_image_for_deepencoder,
     rasterize_svg,
+    score_svg_against_image,
+    svg_rasterizer_available,
     unpad_and_clean_svg,
 )
 
@@ -89,9 +93,11 @@ def _decode_embeds(
     embeds: torch.Tensor,
     prompt: str,
     max_new_tokens: int,
+    num_candidates: int = 1,
     **gen_kwargs,
 ):
-    """Load the decoder through ComfyUI with room for this run's KV cache, then generate.
+    """Load the decoder through ComfyUI with room for this run's KV cache, then generate
+    `num_candidates` rollouts from one prefill. Returns a list of `(raw_text, stats)`.
 
     The whole-decoder pin (dynamic VRAM) is sized for the starting KV tier; the engine unpins
     mid-run if a later KV growth needs the room.
@@ -100,7 +106,7 @@ def _decode_embeds(
     prompt_len = len(build_prompt_tokens(handle.tokenizer, handle.config, num_vis, prompt=prompt)[0])
     total_tokens = prompt_len + max_new_tokens
     device = handle.load_decoder(total_tokens)
-    return run_unlimited_svg_generation(
+    return run_unlimited_svg_candidates(
         model=handle.model,
         tokenizer=handle.tokenizer,
         vision_embeds=embeds.to(device=device, dtype=handle.compute_dtype),
@@ -112,6 +118,7 @@ def _decode_embeds(
         dynamic_vram=handle.decoder_patcher.is_dynamic(),
         pin_decoder=handle.decoder_fits_vram(prompt_len + min(max_new_tokens, INITIAL_KV_NEW_TOKENS)),
         free_memory=handle.free_memory_for,
+        num_candidates=num_candidates,
         **gen_kwargs,
     )
 
@@ -249,6 +256,17 @@ class UnlimitedSVGGenerate(io.ComfyNode):
                 io.Boolean.Input("repair_incomplete_svg", default=True, tooltip="Cleanly close open XML tags if max_new_tokens or anti-loop stops early."),
                 io.Boolean.Input("anti_loop_guard", default=True, tooltip="Stop early if degenerate repeating path loops occur on photos."),
                 io.String.Input("prompt", default=DEFAULT_PROMPT, multiline=False),
+                io.Int.Input(
+                    "candidates",
+                    default=1,
+                    min=1,
+                    max=8,
+                    tooltip=(
+                        "Best-of-N: decode this many SVGs from one shared prefill and keep the one whose render "
+                        "best matches the input image (SSIM, edges, colour, worst region). The first uses your "
+                        "settings; the rest use new seeds (T=0.35+ when greedy). Needs `image`. N times the decode time."
+                    ),
+                ),
             ],
             outputs=[
                 io.SVG.Output(display_name="svg"),
@@ -277,9 +295,14 @@ class UnlimitedSVGGenerate(io.ComfyNode):
         repair_incomplete_svg: bool = True,
         anti_loop_guard: bool = True,
         prompt: str = DEFAULT_PROMPT,
+        candidates: int = 1,
     ):
         if vision_embeds is None and image is None:
             raise ValueError("Connect either `image` or `vision_embeds` to UnlimitedSVGGenerate.")
+        if candidates > 1 and image is None:
+            raise ValueError("`candidates` > 1 scores renders against the input, so connect `image` too.")
+        if candidates > 1 and not svg_rasterizer_available():
+            raise RuntimeError("`candidates` > 1 renders each SVG to score it: install `resvg-py` (or `cairosvg`).")
 
         preset_t, preset_p, _ = _TASK_PRESETS.get(task_preset, (-1.0, -1.0, 0))
         eff_temp = temperature if preset_t < 0 else preset_t
@@ -294,9 +317,10 @@ class UnlimitedSVGGenerate(io.ComfyNode):
         live = LiveSVGStream(model.tokenizer, cls.hidden.unique_id if cls.hidden is not None else None, pad_box=pad_box)
         live.start()
         try:
-            raw_text, stats = _decode_embeds(
+            rollouts = _decode_embeds(
                 model,
                 encoded["embeds"],
+                num_candidates=candidates,
                 prompt=prompt,
                 max_new_tokens=max_new_tokens,
                 temperature=eff_temp,
@@ -310,9 +334,21 @@ class UnlimitedSVGGenerate(io.ComfyNode):
                 token_callback=live if live.active else None,
             )
 
-            svg_text, was_repaired = extract_and_repair_svg(raw_text, repair=repair_incomplete_svg)
-            if pad_box is not None:
-                svg_text = unpad_and_clean_svg(svg_text, pad_box=pad_box, strip_gray_bg=True, round_decimals=-1)
+            finished = []
+            for raw_text, stats in rollouts:
+                svg_text, was_repaired = extract_and_repair_svg(raw_text, repair=repair_incomplete_svg)
+                collapsed = 0
+                if repair_incomplete_svg:
+                    svg_text, collapsed = collapse_repeated_elements(svg_text)
+                if pad_box is not None:
+                    svg_text = unpad_and_clean_svg(svg_text, pad_box=pad_box, strip_gray_bg=True, round_decimals=-1)
+                finished.append((svg_text, stats, was_repaired, collapsed))
+            best = 0
+            scores = []
+            if len(finished) > 1:
+                scores = [score_svg_against_image(svg, image) for svg, _, _, _ in finished]
+                best = max(range(len(scores)), key=lambda i: scores[i]["score"])
+            svg_text, stats, was_repaired, collapsed = finished[best]
         except BaseException:
             live.finish(None, 0, "error")
             raise
@@ -320,7 +356,22 @@ class UnlimitedSVGGenerate(io.ComfyNode):
 
         info = stats.to_dict()
         info["was_repaired"] = was_repaired
+        info["collapsed_repeats"] = collapsed
         info.update(count_svg_elements(svg_text))
+        info["structure"] = audit_svg_structure(svg_text)
+        if scores:
+            info["best_candidate"] = best
+            info["candidates"] = [
+                {
+                    "score": sc["score"],
+                    "generated_tokens": st.generated_tokens,
+                    "decode_seconds": round(st.decode_seconds, 3),
+                    "stopped_reason": st.stopped_reason,
+                    "ssim": sc.get("ssim"),
+                    "worst_patch_delta_e": sc.get("worst_patch_delta_e"),
+                }
+                for sc, (_, st, _, _) in zip(scores, finished)
+            ]
         return io.NodeOutput(_svg_string_to_io(svg_text), svg_text, json.dumps(info, indent=2))
 
 
@@ -477,7 +528,7 @@ class UnlimitedSVGRegionTrace(io.ComfyNode):
 
         regions_out: list[tuple[int, int, int, int, str, str]] = []
         for idx, x0, y0, x1, y1, encoded in crops:
-            raw, _ = _decode_embeds(
+            (raw, _), = _decode_embeds(
                 model,
                 encoded["embeds"],
                 prompt=DEFAULT_PROMPT,

@@ -23,7 +23,7 @@ if str(REPO_ROOT) not in sys.path:
 from unlimited_svg.config import UnlimitedSVGConfig, detect_checkpoint_format
 from unlimited_svg.decoder import UnlimitedSVGForCausalLM, build_unlimited_svg_ops
 from unlimited_svg.deepencoder import _compute_rel_hw, _tiled_rel_pos_sdpa
-from unlimited_svg.engine import run_unlimited_svg_generation
+from unlimited_svg.engine import run_unlimited_svg_candidates, run_unlimited_svg_generation
 from unlimited_svg.kernels_triton import (
     sam_decomposed_rel_pos_attention,
     triton_moe_decode,
@@ -38,11 +38,15 @@ import comfy.model_management as mm
 from unlimited_svg.speculative import LoopWatchdog, SVGDrafter, verify_draft_greedy
 from unlimited_svg.svg_utils import (
     PadBox,
+    audit_svg_structure,
+    collapse_repeated_elements,
     compare_raster_images,
     composite_region_svgs,
     count_svg_elements,
     extract_and_repair_svg,
     prepare_image_for_deepencoder,
+    score_svg_against_image,
+    svg_rasterizer_available,
     unpad_and_clean_svg,
 )
 
@@ -474,6 +478,64 @@ class TestUnlimitedSVGCPU(unittest.TestCase):
         w6_deq_ck = AsymW4A8Int8Layout.dequantize(w6_q, w6_p)
         rel_err6 = (w6_deq_pure - w6_deq_ck).norm() / w6_deq_ck.norm()
         self.assertLess(float(rel_err6), 1e-4)
+
+    def test_svg_repair_keeps_elements_after_a_mid_file_defect(self):
+        head = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2048 2048">'
+        ok = "".join(f'<path d="M{i} 0L{i} 9" fill="#000"/>' for i in range(200))
+        cases = {
+            "duplicate attribute": '<path d="M0 0" fill="#000" fill="#111"/>',
+            "bare ampersand": '<text x="1" y="2">A & B</text>',
+            "control character": '<path d="M0 0\x01" fill="#000"/>',
+            "unquoted attribute": '<path d="M0 0" fill=#000/>',
+        }
+        for name, bad in cases.items():
+            with self.subTest(name):
+                repaired, was_repaired = extract_and_repair_svg(head + ok + bad + ok + "</svg>")
+                self.assertTrue(was_repaired)
+                root = ET.fromstring(repaired)
+                self.assertGreaterEqual(sum(1 for el in root if el.tag.endswith("path")), 400)
+
+        # A dangling paint reference is pointed at the one id sharing its prefix; an ambiguous one is left alone.
+        refs = (
+            head + '<defs><linearGradient id="skinGradient"/><linearGradient id="hairA"/><linearGradient id="hairB"/></defs>'
+            '<path d="M0 0" fill="url(#skinGrad)"/><path d="M0 0" fill="url(#hair)"/></svg>'
+        )
+        fixed, was_repaired = extract_and_repair_svg(refs)
+        self.assertTrue(was_repaired)
+        self.assertIn('fill="url(#skinGradient)"', fixed)
+        self.assertIn('fill="url(#hair)"', fixed)
+        self.assertEqual(extract_and_repair_svg(refs, repair=False), (refs, False))
+
+    def test_svg_loop_tail_is_collapsed_and_audited(self):
+        loop = '<path d="M10 10 L200 200 L300 10 Z" fill="#123456"/>'
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+            '<path d="M1 1 L2 2" fill="url(#gone)"/>' + loop * 7 + "\n" + loop + '<rect width="1" height="1"/></svg>'
+        )
+        audit = audit_svg_structure(svg)
+        self.assertTrue(audit["xml_ok"])
+        self.assertEqual(audit["missing_refs"], ["gone"])
+        self.assertEqual(audit["max_element_repeat"], 8)
+
+        collapsed, removed = collapse_repeated_elements(svg)
+        self.assertEqual(removed, 7)
+        self.assertEqual(collapsed.count(loop), 1)
+        self.assertEqual(audit_svg_structure(collapsed)["max_element_repeat"], 1)
+        # Short or non-adjacent repeats are real drawing content and stay.
+        keep = '<svg><circle r="1"/><circle r="1"/>' + loop + '<g/>' + loop + "</svg>"
+        self.assertEqual(collapse_repeated_elements(keep), (keep, 0))
+
+    @unittest.skipUnless(svg_rasterizer_available(), "needs resvg-py or cairosvg")
+    def test_score_prefers_the_svg_that_matches_the_image(self):
+        img = torch.ones((1, 96, 128, 3))
+        img[:, 24:72, 32:96] = torch.tensor([0.8, 0.1, 0.1])  # red box on white
+        match = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 96"><rect x="32" y="24" width="64" height="48" fill="#cc1a1a"/></svg>'
+        shifted = match.replace('x="32" y="24"', 'x="4" y="4"')
+        empty = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 96"/>'
+        scores = [score_svg_against_image(svg, img)["score"] for svg in (match, shifted, empty)]
+        self.assertGreater(scores[0], scores[1])
+        self.assertGreater(scores[0], scores[2])
+        self.assertEqual(score_svg_against_image("<svg", img)["score"], -100.0)
 
     def test_svg_utils_preprocess_repair_unpad_composite(self):
         # RGBA alpha-on-white + gray-pad aspect ratio tracking
@@ -992,9 +1054,9 @@ class TestUnlimitedSVGCUDA(unittest.TestCase):
 
             with torch.inference_mode(), mock.patch.object(engine, "INITIAL_KV_NEW_TOKENS", 16), \
                     mock.patch.object(engine, "pick_capacity_tier", side_effect=small_tiers):
-                ref_text, ref_stats = engine._generate(handle.model, handle.tokenizer, vis, use_cuda_graph=False, **kwargs)
+                [(ref_text, ref_stats)] = engine._generate(handle.model, handle.tokenizer, vis, use_cuda_graph=False, **kwargs)
                 with mock.patch.object(TieredKVCache, "grow", grow_oom_once):
-                    text, stats = engine._generate(
+                    [(text, stats)] = engine._generate(
                         handle.model, handle.tokenizer, vis, use_cuda_graph=True, static_weights=True,
                         release_pin=release_pin, **kwargs,
                     )
@@ -1005,6 +1067,38 @@ class TestUnlimitedSVGCUDA(unittest.TestCase):
         self.assertNotEqual(stats.stopped_reason, "out_of_memory")
         self.assertEqual(stats.generated_tokens, ref_stats.generated_tokens)
         self.assertEqual(text, ref_text)
+
+    def test_candidates_share_prefill_and_match_standalone_runs(self):
+        # Every Best-of-N candidate must equal a standalone run with that candidate's settings, so the
+        # rolled-back prompt KV state is exact (greedy graphs -> sampled graphs switch included).
+        device = torch.device("cuda")
+        with tempfile.TemporaryDirectory() as tmp:
+            src_dir = Path(tmp) / "raw"
+            _make_tiny_raw_checkpoint(src_dir, dtype=torch.bfloat16)
+            out_file = Path(tmp) / _Q_MOD.VARIANT_FILENAMES["hybrid_w4a8"]
+            _Q_MOD.build_variant(source_dir=src_dir, output_path=out_file, variant="hybrid_w4a8", devices=[device], use_pure=True)
+            handle = load_unlimited_svg_model(str(out_file), compute_dtype=torch.bfloat16)
+            handle.load_decoder(64)
+            torch.manual_seed(0)
+            vis = torch.randn((1, 1 + 4 * 5, 256), device=device, dtype=torch.bfloat16)
+            common = dict(
+                model=handle.model, tokenizer=handle.tokenizer, vision_embeds=vis, max_new_tokens=24,
+                kv_dtype="int8", use_cuda_graph=True, anti_loop_guard=False, stop_on_svg_close=False,
+            )
+            with torch.inference_mode():
+                rollouts = run_unlimited_svg_candidates(**common, temperature=0.0, seed=5, num_candidates=3)
+                solo = [
+                    run_unlimited_svg_generation(**common, temperature=0.0, seed=5),
+                    run_unlimited_svg_generation(**common, temperature=0.35, seed=5 + 1009),
+                    run_unlimited_svg_generation(**common, temperature=0.45, seed=5 + 2018),
+                ]
+            self.assertEqual(len(rollouts), 3)
+            self.assertTrue(all(st.used_cuda_graph for _, st in rollouts))
+            for i, ((text, stats), (ref_text, ref_stats)) in enumerate(zip(rollouts, solo)):
+                self.assertEqual(text, ref_text, f"candidate {i} diverged from its standalone run")
+                self.assertEqual(stats.generated_tokens, ref_stats.generated_tokens)
+            del handle, common, rollouts, solo
+            mm.unload_all_models()
 
     def test_cuda_malloc_async_cudagraph_with_triton_and_cpu_embed(self):
         """Regression test: ComfyUI's default --cuda-malloc (cudaMallocAsync) + Triton + CUDAGraph."""

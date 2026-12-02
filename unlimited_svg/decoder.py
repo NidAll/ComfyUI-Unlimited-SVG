@@ -443,7 +443,8 @@ class UnlimitedSVGMoE(nn.Module):
         )
 
     def _route(self, x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        # Router always runs in FP32 to match upstream MoEGate exactly (weights are BF16 source precision).
+        # Router logits in FP32, softmax in FP32. Upstream MoEGate also casts to FP32, but its `infer` wraps
+        # generation in bf16 autocast, so its logits come out bf16-rounded: near-tied experts can differ.
         with comfy.ops.CastBiasWeightContext(self.gate, x_2d, offloadable=True) as (gate_w, _):
             logits = F.linear(x_2d.float(), gate_w.float(), None)
         if self.scoring_func == "softmax":

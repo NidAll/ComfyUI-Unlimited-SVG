@@ -297,7 +297,12 @@ def _pin_resident_decoder(model: UnlimitedSVGForCausalLM, device: torch.device, 
     return modules
 
 
-def run_unlimited_svg_generation(
+def run_unlimited_svg_generation(*args, **kwargs) -> tuple[str, GenerationStats]:
+    """One SVG rollout; see `run_unlimited_svg_candidates` for the arguments and residency contract."""
+    return run_unlimited_svg_candidates(*args, num_candidates=1, **kwargs)[0]
+
+
+def run_unlimited_svg_candidates(
     model: UnlimitedSVGForCausalLM,
     tokenizer,
     vision_embeds: torch.Tensor,
@@ -306,8 +311,12 @@ def run_unlimited_svg_generation(
     dynamic_vram: bool = False,
     pin_decoder: bool = True,
     **kwargs,
-) -> tuple[str, GenerationStats]:
+) -> list[tuple[str, GenerationStats]]:
     """Execute prefill + high-speed autoregressive SVG decoding on `vision_embeds [1, N_vis, D]`.
+
+    `num_candidates` rollouts share one prefill (Best-of-N); the first uses the given sampling
+    settings and streams to `token_callback`, the others use new seeds. Returns `(raw_text, stats)`
+    per candidate, in order.
 
     The caller makes the decoder resident through ComfyUI first. `cpu_embed=None` follows
     ComfyUI's placement of the embedding table (host-row gather when it is not resident).
@@ -374,8 +383,9 @@ def _generate(
     free_memory: Optional[Callable[[int, torch.device], None]] = None,
     dynamic_vram: bool = False,
     release_pin: Optional[Callable[[], None]] = None,
-) -> tuple[str, GenerationStats]:
-    """Prefill + decode; see `run_unlimited_svg_generation` for the residency contract."""
+    num_candidates: int = 1,
+) -> list[tuple[str, GenerationStats]]:
+    """Prefill + decode; see `run_unlimited_svg_candidates` for the residency contract."""
     t_start = time.perf_counter()
     config = model.config
     device = vision_embeds.device
@@ -427,24 +437,6 @@ def _generate(
     if is_cuda:
         torch.cuda.synchronize(device)
     t_prefill = time.perf_counter() - t_pre0
-
-    generator = torch.Generator(device=device).manual_seed(int(seed) & 0xFFFFFFFFFFFFFFFF) if not is_greedy else None
-    first_tok = _sample_single(first_logits, temperature, top_p, top_k, generator)
-
-    generated: list[int] = [first_tok]
-    eos_id = config.eos_token_id
-    # Use bucketed widths {1, 2, 4} (max_draft=3): matches grouped MoE & limits graphs to 3 buckets!
-    drafter = SVGDrafter(
-        tokenizer=tokenizer,
-        mode=speculative_mode,
-        max_draft=3,
-        max_ngram=4,
-        min_ngram=2,
-        bucket_widths=True,
-    )
-    drafter.observe([first_tok])
-    watchdog = LoopWatchdog(enabled=anti_loop_guard)
-    watchdog.update([first_tok])
 
     # Only decode tail text to check `</svg>` when an emitted token actually contains `>`.
     close_angle_ids: Optional[frozenset[int]] = getattr(tokenizer, "close_angle_ids", None) if stop_on_svg_close else None
@@ -593,159 +585,195 @@ def _generate(
                 clear_graphs()
         return forward_step_eager(tokens)
 
-    pbar = comfy.utils.ProgressBar(effective_max_new)
-    pbar.update(1)
-    pbar_pending = 0
-    if progress_callback is not None:
-        progress_callback(1, effective_max_new)
-
-    spec_steps = 0
-    spec_proposed = 0
-    spec_accepted = 0
-    stopped_reason = "max_tokens"
-
-    t_dec0 = time.perf_counter()
+    # Candidates share this prefill: decode only writes KV rows at or after `prompt_len`, so rolling
+    # the cache index back restores the prompt state. Candidate 0 uses the caller's settings; the rest
+    # sample with a new seed (and a mild temperature when the caller asked for greedy).
+    base_temperature = temperature
+    results: list[tuple[str, GenerationStats]] = []
     try:
-        if first_tok == eos_id:
-            stopped_reason = "eos"
-        else:
-            while len(generated) < effective_max_new:
-                mm.throw_exception_if_processing_interrupted()
+        for ci in range(max(1, int(num_candidates))):
+            t_cand0 = t_start if ci == 0 else time.perf_counter()
+            if ci > 0:
+                kv_cache.rollback(prompt_len)
+            temperature = base_temperature if ci == 0 or base_temperature > 0.0 else 0.35 + 0.1 * min(ci - 1, 3)
+            seed_ci = int(seed) + ci * 1009
+            if graphs and (temperature <= 0.0) != is_greedy:
+                clear_graphs()  # graph buckets bake in greedy argmax vs. full logits
+            is_greedy = temperature <= 0.0
+            stream_callback = token_callback if ci == 0 else None
+            generator = torch.Generator(device=device).manual_seed(seed_ci & 0xFFFFFFFFFFFFFFFF) if not is_greedy else None
+            first_tok = _sample_single(first_logits, temperature, top_p, top_k, generator)
 
-                remaining = effective_max_new - len(generated)
-                draft = drafter.propose(max_len=min(3, remaining - 1)) if remaining > 1 else []
-                step_width = 1 + len(draft)
+            generated: list[int] = [first_tok]
+            eos_id = config.eos_token_id
+            # Use bucketed widths {1, 2, 4} (max_draft=3): matches grouped MoE & limits graphs to 3 buckets!
+            drafter = SVGDrafter(
+                tokenizer=tokenizer,
+                mode=speculative_mode,
+                max_draft=3,
+                max_ngram=4,
+                min_ngram=2,
+                bucket_widths=True,
+            )
+            drafter.observe([first_tok])
+            watchdog = LoopWatchdog(enabled=anti_loop_guard)
+            watchdog.update([first_tok])
 
-                # Grow KV cache tier if needed. Graphs bake in the cache pointers, so drop them (and
-                # their memory pools) first; on OOM let ComfyUI free room once, then stop cleanly.
-                if kv_cache.index + step_width > kv_cache.capacity:
-                    new_cap = pick_capacity_tier(kv_cache.index + step_width + 1024, max_total)
-                    if new_cap > kv_cache.capacity:
-                        clear_graphs()
-                        grown = _grow_kv_cache(kv_cache, new_cap, device, free_memory)
-                        if not grown and release_pin is not None:
-                            # Pinned weights cannot page out: unpin and stream layers for the rest
-                            # of the run (whole-model graphs need weights that never move).
-                            _LOGGER.info("Unlimited-SVG: unpinning the decoder to grow the KV cache to %d tokens.", new_cap)
-                            release_pin()
-                            release_pin = None
-                            graph_ok = False
-                            prefetch = is_cuda
-                            setup_layer_graphs()
-                            grown = _grow_kv_cache(kv_cache, new_cap, device, free_memory)
-                        if not grown:
-                            stopped_reason = "out_of_memory"
+            pbar = comfy.utils.ProgressBar(effective_max_new)
+            pbar.update(1)
+            pbar_pending = 0
+            if progress_callback is not None:
+                progress_callback(1, effective_max_new)
+
+            spec_steps = 0
+            spec_proposed = 0
+            spec_accepted = 0
+            stopped_reason = "max_tokens"
+
+            t_dec0 = time.perf_counter()
+            try:
+                if first_tok == eos_id:
+                    stopped_reason = "eos"
+                else:
+                    while len(generated) < effective_max_new:
+                        mm.throw_exception_if_processing_interrupted()
+
+                        remaining = effective_max_new - len(generated)
+                        draft = drafter.propose(max_len=min(3, remaining - 1)) if remaining > 1 else []
+                        step_width = 1 + len(draft)
+
+                        # Grow KV cache tier if needed. Graphs bake in the cache pointers, so drop them (and
+                        # their memory pools) first; on OOM let ComfyUI free room once, then stop cleanly.
+                        if kv_cache.index + step_width > kv_cache.capacity:
+                            new_cap = pick_capacity_tier(kv_cache.index + step_width + 1024, max_total)
+                            if new_cap > kv_cache.capacity:
+                                clear_graphs()
+                                grown = _grow_kv_cache(kv_cache, new_cap, device, free_memory)
+                                if not grown and release_pin is not None:
+                                    # Pinned weights cannot page out: unpin and stream layers for the rest
+                                    # of the run (whole-model graphs need weights that never move).
+                                    _LOGGER.info("Unlimited-SVG: unpinning the decoder to grow the KV cache to %d tokens.", new_cap)
+                                    release_pin()
+                                    release_pin = None
+                                    graph_ok = False
+                                    prefetch = is_cuda
+                                    setup_layer_graphs()
+                                    grown = _grow_kv_cache(kv_cache, new_cap, device, free_memory)
+                                if not grown:
+                                    stopped_reason = "out_of_memory"
+                                    break
+
+                        step_tokens = [generated[-1]] + draft
+                        g = get_graph(step_width)
+
+                        if is_greedy and g is not None:
+                            preds = g.replay_greedy(model, step_tokens, kv_cache, dtype)
+                            if draft:
+                                spec_steps += 1
+                                spec_proposed += len(draft)
+                                new_toks, matched = verify_draft_greedy_ids(preds, draft)
+                                spec_accepted += matched
+                                kv_cache.advance(1 + matched)
+                            else:
+                                new_toks = [preds[0]]
+                                kv_cache.advance(1)
+                        else:
+                            step_logits = (
+                                g.replay_logits(model, step_tokens, kv_cache, dtype)
+                                if g is not None
+                                else forward_step(step_tokens)
+                            )
+                            if draft:
+                                spec_steps += 1
+                                spec_proposed += len(draft)
+                                if is_greedy:
+                                    new_toks, matched = verify_draft_greedy(step_logits, draft)
+                                else:
+                                    new_toks, matched = verify_draft_sampled(
+                                        step_logits,
+                                        draft,
+                                        temperature=temperature,
+                                        top_p=top_p,
+                                        top_k=top_k,
+                                        generator=generator,
+                                    )
+                                spec_accepted += matched
+                                kv_cache.advance(1 + matched)
+                            else:
+                                tok = _sample_single(step_logits[0, 0], temperature, top_p, top_k, generator)
+                                new_toks = [tok]
+                                kv_cache.advance(1)
+
+                        # Truncate at EOS or budget limit.
+                        hit_eos = False
+                        accepted_emit: list[int] = []
+                        for t in new_toks:
+                            if len(generated) + len(accepted_emit) >= effective_max_new:
+                                break
+                            accepted_emit.append(t)
+                            if t == eos_id:
+                                hit_eos = True
+                                break
+
+                        generated.extend(accepted_emit)
+                        drafter.observe(accepted_emit)
+                        pbar_pending += len(accepted_emit)
+                        if pbar_pending >= _PBAR_BATCH_TOKENS:
+                            pbar.update(pbar_pending)
+                            pbar_pending = 0
+                            if progress_callback is not None:
+                                progress_callback(len(generated), effective_max_new)
+                            if stream_callback is not None:
+                                # Read-only view of the accepted tokens (live preview); must not mutate.
+                                stream_callback(generated)
+
+                        if hit_eos:
+                            stopped_reason = "eos"
                             break
 
-                step_tokens = [generated[-1]] + draft
-                g = get_graph(step_width)
+                        if stop_on_svg_close:
+                            check_now = close_angle_ids is None or any(t in close_angle_ids for t in accepted_emit)
+                            if check_now:
+                                tail_str = tokenizer.decode(generated[-8:], skip_special_tokens=False)
+                                if "</svg>" in tail_str:
+                                    stopped_reason = "svg_close"
+                                    break
 
-                if is_greedy and g is not None:
-                    preds = g.replay_greedy(model, step_tokens, kv_cache, dtype)
-                    if draft:
-                        spec_steps += 1
-                        spec_proposed += len(draft)
-                        new_toks, matched = verify_draft_greedy_ids(preds, draft)
-                        spec_accepted += matched
-                        kv_cache.advance(1 + matched)
-                    else:
-                        new_toks = [preds[0]]
-                        kv_cache.advance(1)
-                else:
-                    step_logits = (
-                        g.replay_logits(model, step_tokens, kv_cache, dtype)
-                        if g is not None
-                        else forward_step(step_tokens)
-                    )
-                    if draft:
-                        spec_steps += 1
-                        spec_proposed += len(draft)
-                        if is_greedy:
-                            new_toks, matched = verify_draft_greedy(step_logits, draft)
-                        else:
-                            new_toks, matched = verify_draft_sampled(
-                                step_logits,
-                                draft,
-                                temperature=temperature,
-                                top_p=top_p,
-                                top_k=top_k,
-                                generator=generator,
-                            )
-                        spec_accepted += matched
-                        kv_cache.advance(1 + matched)
-                    else:
-                        tok = _sample_single(step_logits[0, 0], temperature, top_p, top_k, generator)
-                        new_toks = [tok]
-                        kv_cache.advance(1)
-
-                # Truncate at EOS or budget limit.
-                hit_eos = False
-                accepted_emit: list[int] = []
-                for t in new_toks:
-                    if len(generated) + len(accepted_emit) >= effective_max_new:
-                        break
-                    accepted_emit.append(t)
-                    if t == eos_id:
-                        hit_eos = True
-                        break
-
-                generated.extend(accepted_emit)
-                drafter.observe(accepted_emit)
-                pbar_pending += len(accepted_emit)
-                if pbar_pending >= _PBAR_BATCH_TOKENS:
+                        if watchdog.update(accepted_emit):
+                            stopped_reason = "anti_loop"
+                            break
+            finally:
+                if pbar_pending > 0:
                     pbar.update(pbar_pending)
-                    pbar_pending = 0
                     if progress_callback is not None:
                         progress_callback(len(generated), effective_max_new)
-                    if token_callback is not None:
-                        # Read-only view of the accepted tokens (live preview); must not mutate.
-                        token_callback(generated)
 
-                if hit_eos:
-                    stopped_reason = "eos"
-                    break
+            if is_cuda:
+                torch.cuda.synchronize(device)
+            t_decode = time.perf_counter() - t_dec0
+            t_total = time.perf_counter() - t_cand0
 
-                if stop_on_svg_close:
-                    check_now = close_angle_ids is None or any(t in close_angle_ids for t in accepted_emit)
-                    if check_now:
-                        tail_str = tokenizer.decode(generated[-8:], skip_special_tokens=False)
-                        if "</svg>" in tail_str:
-                            stopped_reason = "svg_close"
-                            break
+            raw_text = tokenizer.decode(generated, skip_special_tokens=False)
+            if raw_text.endswith(DEFAULT_STOP_STR):
+                raw_text = raw_text[: -len(DEFAULT_STOP_STR)]
+            raw_text = raw_text.strip()
 
-                if watchdog.update(accepted_emit):
-                    stopped_reason = "anti_loop"
-                    break
+            tok_s = len(generated) / max(t_decode, 1e-6)
+            stats = GenerationStats(
+                prompt_tokens=prompt_len,
+                generated_tokens=len(generated),
+                elapsed_seconds=t_total,
+                prefill_seconds=t_prefill if ci == 0 else 0.0,
+                decode_seconds=t_decode,
+                tokens_per_second=tok_s,
+                speculative_steps=spec_steps,
+                speculative_proposed=spec_proposed,
+                speculative_accepted=spec_accepted,
+                stopped_reason=stopped_reason,
+                kv_dtype=kv_cache.kv_dtype,
+                used_cuda_graph=used_cuda_graph_any,
+            )
+            results.append((raw_text, stats))
     finally:
-        if pbar_pending > 0:
-            pbar.update(pbar_pending)
-            if progress_callback is not None:
-                progress_callback(len(generated), effective_max_new)
         clear_graphs()
-
-    if is_cuda:
-        torch.cuda.synchronize(device)
-    t_decode = time.perf_counter() - t_dec0
-    t_total = time.perf_counter() - t_start
-
-    raw_text = tokenizer.decode(generated, skip_special_tokens=False)
-    if raw_text.endswith(DEFAULT_STOP_STR):
-        raw_text = raw_text[: -len(DEFAULT_STOP_STR)]
-    raw_text = raw_text.strip()
-
-    tok_s = len(generated) / max(t_decode, 1e-6)
-    stats = GenerationStats(
-        prompt_tokens=prompt_len,
-        generated_tokens=len(generated),
-        elapsed_seconds=t_total,
-        prefill_seconds=t_prefill,
-        decode_seconds=t_decode,
-        tokens_per_second=tok_s,
-        speculative_steps=spec_steps,
-        speculative_proposed=spec_proposed,
-        speculative_accepted=spec_accepted,
-        stopped_reason=stopped_reason,
-        kv_dtype=kv_cache.kv_dtype,
-        used_cuda_graph=used_cuda_graph_any,
-    )
-    return raw_text, stats
+    return results
